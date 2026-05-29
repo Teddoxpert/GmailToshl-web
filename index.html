@@ -1740,18 +1740,18 @@ Rules:
                 const allDates = allTransactions.map(t => t.date).filter(Boolean).sort();
                 const stmtFrom = allDates[0];
                 const stmtTo = allDates[allDates.length - 1];
+                const bufferFrom = new Date(new Date(stmtFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
+                const bufferTo = new Date(new Date(stmtTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
 
                 const hasGeminiAccess = (GEMINI_API_KEY && GEMINI_API_KEY.length > 10) || (isGoogleConnected && GOOGLE_CLOUD_PROJECT_ID);
                 const autoScan = autoScanEmailsCheckbox.checked && isGoogleConnected && hasGeminiAccess;
 
                 if (autoScan) {
-                    logActivity(`Auto-scanning emails ${stmtFrom} to ${stmtTo} to consolidate with statement...`, 'success', 'stmt-status');
-                    await scanGmail({ startDate: stmtFrom, endDate: stmtTo, preservePending: true });
+                    logActivity(`Auto-scanning emails ${bufferFrom} to ${bufferTo} (statement ${stmtFrom}–${stmtTo} ±7 days) to consolidate with statement...`, 'success', 'stmt-status');
+                    await scanGmail({ startDate: bufferFrom, endDate: bufferTo, preservePending: true });
                     logActivity(`Statement + email consolidation complete (${allTransactions.length} stmt transactions).`, 'success', 'stmt-status');
                 } else {
                     logActivity(`Total: ${allTransactions.length} transactions. Checking duplicates against Toshl...`, 'success', 'stmt-status');
-                    const bufferFrom = new Date(new Date(stmtFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
-                    const bufferTo = new Date(new Date(stmtTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
                     const existing = await getExistingToshlEntries(bufferFrom, bufferTo);
                     const duplicateIds = await detectDuplicatesBatch(allTransactions, existing);
                     allTransactions.forEach(tx => {
