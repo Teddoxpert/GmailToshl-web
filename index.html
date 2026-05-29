@@ -1580,10 +1580,65 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
             return parsed;
         }
 
+        function amountsMatch(a, b) {
+            const x = parseFloat(a), y = parseFloat(b);
+            if (isNaN(x) || isNaN(y)) return false;
+            return Math.abs(x - y) < 0.01;
+        }
+
+        function datesWithinDays(a, b, days) {
+            if (!a || !b) return true;
+            const da = new Date(a).getTime(), db = new Date(b).getTime();
+            if (isNaN(da) || isNaN(db)) return true;
+            return Math.abs(da - db) <= days * 86400000;
+        }
+
+        function findPendingMatch(newReceipt, messageId) {
+            if (!messageId) return null;
+            return pendingReceipts.find(r =>
+                r.id === messageId
+                && amountsMatch(r.amount, newReceipt.amount)
+                && (!r.currency || !newReceipt.currency || r.currency.toUpperCase() === newReceipt.currency.toUpperCase())
+                && datesWithinDays(r.date, newReceipt.date, 3)
+            ) || null;
+        }
+
+        function enrichPendingReceipt(existing, incoming, sourceTagSuffix) {
+            const filled = [];
+            const fillIfEmpty = (field) => {
+                if ((!existing[field] || existing[field] === '') && incoming[field]) {
+                    existing[field] = incoming[field];
+                    filled.push(field);
+                }
+            };
+            fillIfEmpty('date');
+            fillIfEmpty('currency');
+            fillIfEmpty('description');
+            fillIfEmpty('category');
+            if (incoming.vendor && (!existing.vendor || existing.vendor.length < incoming.vendor.length)) {
+                if (existing.vendor !== incoming.vendor) {
+                    existing.vendor = incoming.vendor;
+                    filled.push('vendor');
+                }
+            }
+            const sources = new Set(existing.enrichedFrom || []);
+            sources.add(sourceTagSuffix);
+            existing.enrichedFrom = [...sources];
+            return filled;
+        }
+
         function pushReceiptFromException(ex, data, sourceTagSuffix) {
             const norm = normalizeReceiptData(data);
-            if (!norm.vendor || !norm.amount) return false;
+            if (!norm.vendor || !norm.amount) return { ok: false };
             if (!norm.date && ex.emailDate) norm.date = ex.emailDate;
+
+            const match = findPendingMatch(norm, ex.messageId);
+            if (match) {
+                const filled = enrichPendingReceipt(match, norm, sourceTagSuffix);
+                renderReviewQueue();
+                return { ok: true, enriched: true, filled };
+            }
+
             const id = `${ex.messageId || 'ex'}_${ex.id}`;
             pendingReceipts.unshift({
                 ...norm,
@@ -1597,7 +1652,7 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
             });
             if (ex.messageId) processedMessageIds.add(ex.messageId);
             renderReviewQueue();
-            return true;
+            return { ok: true, enriched: false };
         }
 
         async function handleDecryptException(id, password) {
@@ -1610,9 +1665,13 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
                 updateException(id, { statusText: 'Extracting...' });
                 const data = await extractExpenseFromText(text, ex.emailContent, 'PDF');
                 if (!data || !data.is_expense) throw new Error('Gemini found no expense in the decrypted PDF.');
-                if (!pushReceiptFromException(ex, data, 'decrypted')) throw new Error('Extracted but missing vendor/amount.');
-                updateException(id, { status: 'done', statusText: 'Added to review queue' });
-                logActivity(`Decrypted ${ex.filename}: receipt added to review queue.`, 'success');
+                const result = pushReceiptFromException(ex, data, 'decrypted');
+                if (!result.ok) throw new Error('Extracted but missing vendor/amount.');
+                const statusText = result.enriched
+                    ? (result.filled && result.filled.length ? `Enriched first-pass receipt (${result.filled.join(', ')})` : 'Matched first-pass receipt')
+                    : 'Added to review queue';
+                updateException(id, { status: 'done', statusText });
+                logActivity(`Decrypted ${ex.filename}: ${result.enriched ? 'merged into existing receipt' + (result.filled && result.filled.length ? ` (filled: ${result.filled.join(', ')})` : '') : 'receipt added to review queue'}.`, 'success');
                 setTimeout(() => removeException(id), 4000);
             } catch (err) {
                 const msg = (err && err.name === 'PasswordException') ? 'Wrong password.' : (err.message || 'Decrypt failed.');
@@ -1677,9 +1736,13 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
                     data = await extractExpenseFromText(text, ex.emailContent, 'linked page');
                 }
                 if (!data || !data.is_expense) throw new Error('Gemini found no expense at the linked URL.');
-                if (!pushReceiptFromException(ex, data, 'linked')) throw new Error('Extracted but missing vendor/amount.');
-                updateException(id, { status: 'done', statusText: 'Added to review queue' });
-                logActivity(`Fetched linked receipt: added to review queue.`, 'success');
+                const result = pushReceiptFromException(ex, data, 'linked');
+                if (!result.ok) throw new Error('Extracted but missing vendor/amount.');
+                const statusText = result.enriched
+                    ? (result.filled && result.filled.length ? `Enriched first-pass receipt (${result.filled.join(', ')})` : 'Matched first-pass receipt')
+                    : 'Added to review queue';
+                updateException(id, { status: 'done', statusText });
+                logActivity(`Fetched linked receipt: ${result.enriched ? 'merged into existing receipt' + (result.filled && result.filled.length ? ` (filled: ${result.filled.join(', ')})` : '') : 'added to review queue'}.`, 'success');
                 setTimeout(() => removeException(id), 4000);
             } catch (err) {
                 updateException(id, { status: 'failed', statusText: err.message || 'Fetch failed.' });
