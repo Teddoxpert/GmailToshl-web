@@ -130,6 +130,11 @@
                         <p id="google-status-text">Status: Not Connected</p>
                         <p id="toshl-status-text">Status: Not Connected</p>
                     </div>
+                    <div class="flex items-center justify-end space-x-3 text-xs mt-3 pt-3 border-t border-gray-200 dark:border-gray-700">
+                        <button id="export-settings-csv-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Download all connection settings (incl. API tokens) as CSV"><i class="fas fa-download mr-1"></i>Settings CSV</button>
+                        <button id="import-settings-csv-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Restore connection settings from CSV file"><i class="fas fa-upload mr-1"></i>Import CSV</button>
+                        <input type="file" id="import-settings-csv-input" accept=".csv,text/csv" class="hidden">
+                    </div>
                 </div>
 
                 <div class="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md">
@@ -143,10 +148,13 @@
                         <button id="add-card-mapping-btn" class="bg-blue-500 text-white font-bold px-3 py-2 rounded-lg hover:bg-blue-600 transition text-sm"><i class="fas fa-plus"></i></button>
                     </div>
                     <p id="toshl-tags-status" class="text-xs text-gray-400 dark:text-gray-500 mt-2">Connect Toshl to see existing tags.</p>
-                    <div class="flex items-center justify-end space-x-3 text-xs mt-2">
-                        <button id="export-mappings-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Download mappings + connection settings (incl. API tokens) as JSON"><i class="fas fa-download mr-1"></i>Export</button>
-                        <button id="import-mappings-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Restore mappings + connection settings from JSON file"><i class="fas fa-upload mr-1"></i>Import</button>
+                    <div class="flex items-center justify-end flex-wrap gap-x-3 gap-y-1 text-xs mt-2">
+                        <button id="export-mappings-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Download mappings + connection settings (incl. API tokens) as JSON"><i class="fas fa-download mr-1"></i>Export JSON</button>
+                        <button id="import-mappings-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Restore mappings + connection settings from JSON file"><i class="fas fa-upload mr-1"></i>Import JSON</button>
                         <input type="file" id="import-mappings-input" accept=".json,application/json" class="hidden">
+                        <button id="export-mappings-csv-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Download card → tag mappings as CSV"><i class="fas fa-download mr-1"></i>Mappings CSV</button>
+                        <button id="import-mappings-csv-btn" class="text-indigo-500 hover:text-indigo-400 dark:text-indigo-400 dark:hover:text-indigo-300" title="Restore card → tag mappings from CSV file"><i class="fas fa-upload mr-1"></i>Import CSV</button>
+                        <input type="file" id="import-mappings-csv-input" accept=".csv,text/csv" class="hidden">
                     </div>
                 </div>
 
@@ -566,6 +574,198 @@
                 showModal('Import error', err.message);
             } finally {
                 importMappingsInput.value = '';
+            }
+        });
+
+        // --- CSV IMPORT/EXPORT ---
+        function csvEscape(s) {
+            const str = String(s ?? '');
+            return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+        }
+
+        function toCsv(rows) {
+            return rows.map(r => r.map(csvEscape).join(',')).join('\r\n') + '\r\n';
+        }
+
+        function parseCsv(text) {
+            const rows = [];
+            let row = [], field = '', inQuotes = false, i = 0;
+            const src = text.replace(/^﻿/, '');
+            while (i < src.length) {
+                const c = src[i];
+                if (inQuotes) {
+                    if (c === '"' && src[i + 1] === '"') { field += '"'; i += 2; continue; }
+                    if (c === '"') { inQuotes = false; i++; continue; }
+                    field += c; i++; continue;
+                }
+                if (c === '"') { inQuotes = true; i++; continue; }
+                if (c === ',') { row.push(field); field = ''; i++; continue; }
+                if (c === '\r' || c === '\n') {
+                    row.push(field); field = '';
+                    if (row.length > 1 || row[0] !== '') rows.push(row);
+                    row = [];
+                    if (c === '\r' && src[i + 1] === '\n') i++;
+                    i++; continue;
+                }
+                field += c; i++;
+            }
+            if (field !== '' || row.length > 0) { row.push(field); if (row.length > 1 || row[0] !== '') rows.push(row); }
+            return rows;
+        }
+
+        function downloadFile(filename, content, mime) {
+            const blob = new Blob([content], { type: mime });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+        }
+
+        const SETTINGS_CSV_KEYS = [
+            ['google_client_id', 'GOOGLE_CLIENT_ID', () => gcidInput],
+            ['google_cloud_project_id', 'GOOGLE_CLOUD_PROJECT_ID', () => gcpInput],
+            ['cors_proxy_url', 'CORS_PROXY_URL', () => proxyInput],
+            ['toshl_api_token', 'TOSH_API_TOKEN', () => toshlTokenInput],
+            ['gemini_api_key', 'GEMINI_API_KEY', () => geminiKeyInput]
+        ];
+
+        const exportSettingsCsvBtn = document.getElementById('export-settings-csv-btn');
+        const importSettingsCsvBtn = document.getElementById('import-settings-csv-btn');
+        const importSettingsCsvInput = document.getElementById('import-settings-csv-input');
+
+        exportSettingsCsvBtn.addEventListener('click', () => {
+            const settings = {
+                google_client_id: GOOGLE_CLIENT_ID || '',
+                google_cloud_project_id: GOOGLE_CLOUD_PROJECT_ID || '',
+                cors_proxy_url: CORS_PROXY_URL || '',
+                toshl_api_token: TOSH_API_TOKEN || '',
+                gemini_api_key: GEMINI_API_KEY || ''
+            };
+            const filled = Object.values(settings).filter(v => v).length;
+            if (filled === 0) {
+                showModal('Export', 'Nothing to export yet — no connection settings have been saved.');
+                return;
+            }
+            const rows = [['key', 'value']];
+            for (const [csvKey] of SETTINGS_CSV_KEYS) rows.push([csvKey, settings[csvKey]]);
+            downloadFile(`gmailtoshl-settings-${new Date().toISOString().split('T')[0]}.csv`, toCsv(rows), 'text/csv');
+            logActivity(`Exported ${filled} setting(s) as CSV. Keep this file private — it contains API tokens.`, 'success');
+        });
+
+        importSettingsCsvBtn.addEventListener('click', () => importSettingsCsvInput.click());
+
+        importSettingsCsvInput.addEventListener('change', async (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            try {
+                const rows = parseCsv(await file.text());
+                if (rows.length === 0) throw new Error('CSV is empty.');
+                const header = rows[0].map(h => h.trim().toLowerCase());
+                const keyIdx = header.indexOf('key');
+                const valIdx = header.indexOf('value');
+                if (keyIdx === -1 || valIdx === -1) throw new Error('Expected a header row with "key" and "value" columns.');
+
+                const map = new Map();
+                for (let r = 1; r < rows.length; r++) {
+                    const k = (rows[r][keyIdx] || '').trim().toLowerCase();
+                    const v = (rows[r][valIdx] || '').trim();
+                    if (k && v) map.set(k, v);
+                }
+
+                let applied = 0;
+                for (const [csvKey, varName, getInput] of SETTINGS_CSV_KEYS) {
+                    const v = map.get(csvKey);
+                    if (!v) continue;
+                    if (varName === 'GOOGLE_CLIENT_ID') GOOGLE_CLIENT_ID = v;
+                    else if (varName === 'GOOGLE_CLOUD_PROJECT_ID') GOOGLE_CLOUD_PROJECT_ID = v;
+                    else if (varName === 'CORS_PROXY_URL') CORS_PROXY_URL = v;
+                    else if (varName === 'TOSH_API_TOKEN') TOSH_API_TOKEN = v;
+                    else if (varName === 'GEMINI_API_KEY') GEMINI_API_KEY = v;
+                    try { localStorage.setItem(csvKey, v); } catch(_) {}
+                    const inputEl = getInput();
+                    if (inputEl) inputEl.value = v;
+                    applied++;
+                }
+
+                if (applied === 0) {
+                    logActivity('Import: no recognised settings in CSV.', 'error');
+                    showModal('Import', 'No recognised settings were found. Expected keys: google_client_id, google_cloud_project_id, cors_proxy_url, toshl_api_token, gemini_api_key.');
+                    return;
+                }
+
+                updateUIState();
+                if (TOSH_API_TOKEN && CORS_PROXY_URL) fetchToshlTags();
+                logActivity(`Imported ${applied} setting(s) from CSV.`, 'success');
+            } catch (err) {
+                logActivity(`Settings CSV import failed: ${err.message}`, 'error');
+                showModal('Import error', err.message);
+            } finally {
+                importSettingsCsvInput.value = '';
+            }
+        });
+
+        const exportMappingsCsvBtn = document.getElementById('export-mappings-csv-btn');
+        const importMappingsCsvBtn = document.getElementById('import-mappings-csv-btn');
+        const importMappingsCsvInput = document.getElementById('import-mappings-csv-input');
+
+        exportMappingsCsvBtn.addEventListener('click', () => {
+            if (cardTagMappings.length === 0) {
+                showModal('Export', 'Nothing to export yet — no card → tag mappings have been added.');
+                return;
+            }
+            const rows = [['card_last_four', 'tag_name']];
+            for (const m of cardTagMappings) rows.push([m.cardLastFour, m.tagName]);
+            downloadFile(`gmailtoshl-mappings-${new Date().toISOString().split('T')[0]}.csv`, toCsv(rows), 'text/csv');
+            logActivity(`Exported ${cardTagMappings.length} mapping(s) as CSV.`, 'success');
+        });
+
+        importMappingsCsvBtn.addEventListener('click', () => importMappingsCsvInput.click());
+
+        importMappingsCsvInput.addEventListener('change', async (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            try {
+                const rows = parseCsv(await file.text());
+                if (rows.length === 0) throw new Error('CSV is empty.');
+                const header = rows[0].map(h => h.trim().toLowerCase());
+                const cardIdx = header.indexOf('card_last_four');
+                const tagIdx = header.indexOf('tag_name');
+                if (cardIdx === -1 || tagIdx === -1) throw new Error('Expected a header row with "card_last_four" and "tag_name" columns.');
+
+                let added = 0, skipped = 0;
+                for (let r = 1; r < rows.length; r++) {
+                    const last4 = (rows[r][cardIdx] || '').toString().replace(/\D/g, '').slice(-4);
+                    const tagName = (rows[r][tagIdx] || '').toString().trim();
+                    if (last4.length !== 4 || !tagName) { skipped++; continue; }
+                    cardTagMappings = cardTagMappings.filter(m => m.cardLastFour !== last4);
+                    cardTagMappings.push({ cardLastFour: last4, tagName });
+                    detectedUnmappedCards.delete(last4);
+                    added++;
+                }
+                try { localStorage.setItem('card_tag_mappings', JSON.stringify(cardTagMappings)); } catch(_) {}
+                persistDetectedCards();
+                renderCardMappings();
+
+                let receiptsUpdated = 0;
+                pendingReceipts.forEach(r => {
+                    const m = cardTagMappings.find(m => m.cardLastFour === r.cardLastFour);
+                    if (m && r.tag !== m.tagName) { r.tag = m.tagName; receiptsUpdated++; }
+                });
+                if (receiptsUpdated > 0) renderReviewQueue();
+
+                const parts = [`${added} mapping(s)`];
+                if (skipped) parts.push(`${skipped} skipped`);
+                if (receiptsUpdated) parts.push(`${receiptsUpdated} receipt(s) tagged`);
+                logActivity(`Imported CSV: ${parts.join(', ')}.`, 'success');
+            } catch (err) {
+                logActivity(`Mappings CSV import failed: ${err.message}`, 'error');
+                showModal('Import error', err.message);
+            } finally {
+                importMappingsCsvInput.value = '';
             }
         });
 
