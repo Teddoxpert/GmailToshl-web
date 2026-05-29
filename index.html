@@ -8,6 +8,12 @@
     <script>tailwind.config = { darkMode: 'class' }</script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.min.js"></script>
+    <script>
+        if (window.pdfjsLib) {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.worker.min.js';
+        }
+    </script>
     <style>
         body { font-family: 'Inter', sans-serif; }
         .status-dot { height: 10px; width: 10px; border-radius: 50%; display: inline-block; }
@@ -206,10 +212,20 @@
                 </div>
             </div>
 
-            <div class="lg:col-span-2 bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md">
-                <h2 class="text-2xl font-bold mb-5">Pending Receipts for Review</h2>
-                <div id="review-queue" class="space-y-4">
-                    <p id="review-placeholder" class="text-gray-500 dark:text-gray-400">No new receipts found. Connect to Google and run a scan!</p>
+            <div class="lg:col-span-2 space-y-6">
+                <div id="exceptions-panel" class="hidden bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md border-l-4 border-amber-500">
+                    <div class="flex justify-between items-center mb-3">
+                        <h2 class="text-xl font-bold flex items-center"><i class="fas fa-triangle-exclamation text-amber-500 mr-2"></i>Needs Attention <span id="exceptions-count" class="ml-2 text-sm font-normal text-gray-500 dark:text-gray-400"></span></h2>
+                        <button id="dismiss-exceptions-btn" class="text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200" title="Hide this panel">Dismiss all</button>
+                    </div>
+                    <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">Receipts that couldn't be extracted on the first pass. Unlock encrypted PDFs or fetch linked receipts to retry.</p>
+                    <div id="exceptions-list" class="space-y-4"></div>
+                </div>
+                <div class="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md">
+                    <h2 class="text-2xl font-bold mb-5">Pending Receipts for Review</h2>
+                    <div id="review-queue" class="space-y-4">
+                        <p id="review-placeholder" class="text-gray-500 dark:text-gray-400">No new receipts found. Connect to Google and run a scan!</p>
+                    </div>
                 </div>
             </div>
         </main>
@@ -264,6 +280,7 @@
         
         let pendingReceipts = [];
         let processedMessageIds = new Set();
+        let exceptions = [];
         let geminiLogs = [];
         let currentLogIndex = -1;
         let cardTagMappings = [];
@@ -315,6 +332,10 @@
         const endDateInput = document.getElementById('end-date');
         const reviewQueueContainer = document.getElementById('review-queue');
         const reviewPlaceholder = document.getElementById('review-placeholder');
+        const exceptionsPanel = document.getElementById('exceptions-panel');
+        const exceptionsList = document.getElementById('exceptions-list');
+        const exceptionsCount = document.getElementById('exceptions-count');
+        const dismissExceptionsBtn = document.getElementById('dismiss-exceptions-btn');
         const activityLogContainer = document.getElementById('activity-log');
         const geminiLogContent = document.getElementById('gemini-log-content');
         const geminiLogPrevBtn = document.getElementById('gemini-log-prev');
@@ -1314,6 +1335,358 @@
             }
         }
 
+        // --- EXCEPTIONS: ENCRYPTED PDFS + LINKED RECEIPTS ---
+
+        function isPdfEncrypted(base64Data) {
+            try {
+                const sample = atob(base64Data.substring(0, 16000).replace(/-/g, '+').replace(/_/g, '/'));
+                return /\/Encrypt\s/.test(sample) || /\/Encrypt</.test(sample);
+            } catch (_) { return false; }
+        }
+
+        function extractReceiptLinks(htmlBody) {
+            if (!htmlBody) return [];
+            const links = [];
+            try {
+                const doc = new DOMParser().parseFromString(htmlBody, 'text/html');
+                const seen = new Set();
+                doc.querySelectorAll('a[href]').forEach(a => {
+                    const href = a.getAttribute('href');
+                    if (!href || !/^https?:\/\//i.test(href)) return;
+                    if (seen.has(href)) return;
+                    const text = (a.textContent || '').trim().slice(0, 200);
+                    const isPdfUrl = /\.pdf(\?|#|$)/i.test(href);
+                    const looksLikeReceipt = /receipt|invoice|tax\s*invoice|download\s*receipt|view\s*receipt|view\s*invoice|download\s*invoice/i.test(text)
+                                          || /receipt|invoice/i.test(href);
+                    if (isPdfUrl || looksLikeReceipt) {
+                        seen.add(href);
+                        links.push({ url: href, anchorText: text || '(no link text)' });
+                    }
+                });
+            } catch (_) { /* malformed HTML — skip link scan */ }
+            return links.slice(0, 5);
+        }
+
+        function getEmailMetadata(message) {
+            const headers = message.payload && message.payload.headers ? message.payload.headers : [];
+            const get = name => (headers.find(h => h.name && h.name.toLowerCase() === name.toLowerCase()) || {}).value || '';
+            return { from: get('From'), subject: get('Subject') };
+        }
+
+        function addException(ex) {
+            const id = `ex_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            exceptions.push({ id, status: 'pending', ...ex });
+            renderExceptions();
+        }
+
+        function removeException(id) {
+            exceptions = exceptions.filter(e => e.id !== id);
+            renderExceptions();
+        }
+
+        function updateException(id, patch) {
+            const idx = exceptions.findIndex(e => e.id === id);
+            if (idx === -1) return;
+            exceptions[idx] = { ...exceptions[idx], ...patch };
+            renderExceptions();
+        }
+
+        function renderExceptions() {
+            if (exceptions.length === 0) {
+                exceptionsPanel.classList.add('hidden');
+                exceptionsList.innerHTML = '';
+                exceptionsCount.textContent = '';
+                return;
+            }
+            exceptionsPanel.classList.remove('hidden');
+            exceptionsCount.textContent = `(${exceptions.length})`;
+            exceptionsList.innerHTML = exceptions.map(renderExceptionCard).join('');
+            wireExceptionHandlers();
+        }
+
+        function renderExceptionCard(ex) {
+            const statusBadge = ex.status === 'working'
+                ? `<span class="text-xs px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-200"><i class="fas fa-spinner fa-spin mr-1"></i>${escapeHtml(ex.statusText || 'Working...')}</span>`
+                : ex.status === 'failed'
+                ? `<span class="text-xs px-2 py-0.5 rounded-full bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200"><i class="fas fa-times-circle mr-1"></i>${escapeHtml(ex.statusText || 'Failed')}</span>`
+                : ex.status === 'done'
+                ? `<span class="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-200"><i class="fas fa-check-circle mr-1"></i>${escapeHtml(ex.statusText || 'Extracted')}</span>`
+                : `<span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-200"><i class="fas fa-circle-pause mr-1"></i>Pending</span>`;
+
+            const fromLine = ex.from
+                ? `<div class="text-xs text-gray-500 dark:text-gray-400 truncate" title="${escapeHtml(ex.from)}">From: ${escapeHtml(ex.from)}</div>`
+                : '';
+            const subjectLine = ex.subject
+                ? `<div class="text-xs text-gray-500 dark:text-gray-400 truncate" title="${escapeHtml(ex.subject)}">Subject: ${escapeHtml(ex.subject)}</div>`
+                : '';
+
+            if (ex.type === 'encrypted_pdf') {
+                const hint = ex.passwordHint
+                    ? `<div class="text-xs mt-2 p-2 bg-gray-50 dark:bg-gray-900 rounded border border-gray-200 dark:border-gray-700"><span class="font-semibold text-gray-700 dark:text-gray-300">Password hint (from email):</span> <span class="text-gray-600 dark:text-gray-400">${escapeHtml(ex.passwordHint)}</span></div>`
+                    : `<div class="text-xs mt-2 text-gray-500 dark:text-gray-400 italic">No password rule mentioned in the email body.</div>`;
+
+                const directControls = `
+                    <div class="mt-3">
+                        <label class="text-xs font-semibold text-gray-700 dark:text-gray-300">Direct password</label>
+                        <div class="flex space-x-2 mt-1">
+                            <input type="password" data-ex-pw="${ex.id}" placeholder="Type the password" class="flex-1 border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg p-2 text-sm focus:ring-2 focus:ring-amber-500 outline-none">
+                            <button data-ex-decrypt="${ex.id}" class="bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold px-3 py-2 rounded-lg">Decrypt</button>
+                        </div>
+                    </div>`;
+
+                const constructControls = `
+                    <div class="mt-3 pt-3 border-t border-gray-200 dark:border-gray-700">
+                        <label class="text-xs font-semibold text-gray-700 dark:text-gray-300">Or auto-construct from your details</label>
+                        <div class="grid grid-cols-2 gap-2 mt-1">
+                            <input type="text" data-ex-pii-nric="${ex.id}" placeholder="NRIC / ID" class="border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg p-2 text-xs">
+                            <input type="text" data-ex-pii-dob="${ex.id}" placeholder="Date of birth (e.g. DDMMYY)" class="border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg p-2 text-xs">
+                            <input type="text" data-ex-pii-acct="${ex.id}" placeholder="Account no." class="border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg p-2 text-xs">
+                            <input type="text" data-ex-pii-other="${ex.id}" placeholder="Other / custom" class="border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg p-2 text-xs">
+                        </div>
+                        <button data-ex-construct="${ex.id}" class="mt-2 w-full bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold py-2 rounded-lg"><i class="fas fa-wand-magic-sparkles mr-1"></i>Construct password & decrypt</button>
+                    </div>`;
+
+                return `
+                    <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-3">
+                        <div class="flex justify-between items-start">
+                            <div class="min-w-0 flex-1 mr-3">
+                                <div class="font-semibold text-sm flex items-center"><i class="fas fa-file-pdf text-amber-500 mr-2"></i>${escapeHtml(ex.filename || 'PDF attachment')}</div>
+                                ${fromLine}${subjectLine}
+                            </div>
+                            ${statusBadge}
+                        </div>
+                        ${hint}
+                        ${directControls}
+                        ${constructControls}
+                    </div>`;
+            }
+
+            if (ex.type === 'linked_receipt') {
+                return `
+                    <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-3">
+                        <div class="flex justify-between items-start">
+                            <div class="min-w-0 flex-1 mr-3">
+                                <div class="font-semibold text-sm flex items-center"><i class="fas fa-link text-amber-500 mr-2"></i>Linked receipt</div>
+                                ${fromLine}${subjectLine}
+                                <div class="text-xs text-gray-600 dark:text-gray-300 mt-1">Anchor: <span class="font-mono">${escapeHtml(ex.anchorText)}</span></div>
+                                <div class="text-xs text-gray-500 dark:text-gray-400 truncate" title="${escapeHtml(ex.url)}"><a href="${escapeHtml(ex.url)}" target="_blank" rel="noopener" class="text-indigo-500 hover:underline">${escapeHtml(ex.url)}</a></div>
+                            </div>
+                            ${statusBadge}
+                        </div>
+                        <div class="mt-3">
+                            <button data-ex-fetch="${ex.id}" class="w-full bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold py-2 rounded-lg"><i class="fas fa-cloud-arrow-down mr-1"></i>Fetch &amp; extract</button>
+                        </div>
+                    </div>`;
+            }
+
+            return '';
+        }
+
+        function wireExceptionHandlers() {
+            exceptionsList.querySelectorAll('[data-ex-decrypt]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const id = btn.getAttribute('data-ex-decrypt');
+                    const pwInput = exceptionsList.querySelector(`[data-ex-pw="${id}"]`);
+                    const password = pwInput ? pwInput.value : '';
+                    if (!password) { showModal('Decrypt', 'Type the password first.'); return; }
+                    handleDecryptException(id, password);
+                });
+            });
+            exceptionsList.querySelectorAll('[data-ex-construct]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const id = btn.getAttribute('data-ex-construct');
+                    const get = sel => (exceptionsList.querySelector(`[data-ex-pii-${sel}="${id}"]`) || {}).value || '';
+                    handleConstructAndDecrypt(id, { nric: get('nric'), dob: get('dob'), account: get('acct'), other: get('other') });
+                });
+            });
+            exceptionsList.querySelectorAll('[data-ex-fetch]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const id = btn.getAttribute('data-ex-fetch');
+                    handleFetchLinkedReceipt(id);
+                });
+            });
+        }
+
+        dismissExceptionsBtn.addEventListener('click', () => {
+            if (exceptions.length === 0) return;
+            exceptions = [];
+            renderExceptions();
+        });
+
+        async function pdfTextFromBase64(base64Data, password) {
+            if (!window.pdfjsLib) throw new Error('PDF library failed to load (PDF.js).');
+            const std = base64Data.replace(/-/g, '+').replace(/_/g, '/');
+            const bytes = Uint8Array.from(atob(std), c => c.charCodeAt(0));
+            const loadingTask = pdfjsLib.getDocument({ data: bytes, password });
+            const pdf = await loadingTask.promise;
+            let text = '';
+            for (let i = 1; i <= pdf.numPages; i++) {
+                const page = await pdf.getPage(i);
+                const content = await page.getTextContent();
+                text += content.items.map(it => it.str).join(' ') + '\n';
+            }
+            return text;
+        }
+
+        async function constructPasswordViaGemini(rule, values) {
+            const prompt = `You will compute a password string from a rule described in plain language and a set of user-supplied values. Output ONLY the resulting password — no JSON, no quotes, no explanation, no surrounding whitespace beyond the password itself.
+
+Rule (from a bank/credit-card email): ${rule}
+
+Available values:
+- NRIC / national ID: ${values.nric || '(not provided)'}
+- Date of birth: ${values.dob || '(not provided)'}
+- Account number: ${values.account || '(not provided)'}
+- Other / custom: ${values.other || '(not provided)'}
+
+Apply the rule using these values. If the rule is ambiguous, prefer the most common interpretation banks use. If a value is missing but the rule needs it, output exactly: MISSING:<which-field>`;
+            const result = await callGeminiText(prompt);
+            addGeminiLog('CONSTRUCT PASSWORD', prompt, 'RESPONSE', result);
+            const trimmed = (result || '').trim();
+            if (trimmed.startsWith('MISSING:')) throw new Error(`Missing value: ${trimmed.slice(8)}`);
+            return trimmed;
+        }
+
+        async function callGeminiText(prompt) {
+            const parts = [{ text: prompt }];
+            const payload = { contents: [{ role: 'user', parts }] };
+            let apiUrl, headers;
+            if (GEMINI_API_KEY) {
+                apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${GEMINI_API_KEY}`;
+                headers = { 'Content-Type': 'application/json' };
+            } else {
+                apiUrl = `https://us-central1-aiplatform.googleapis.com/v1/projects/${GOOGLE_CLOUD_PROJECT_ID}/locations/us-central1/publishers/google/models/gemini-flash-latest:generateContent`;
+                headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${gapi.client.getToken().access_token}` };
+            }
+            const response = await fetch(apiUrl, { method: 'POST', headers, body: JSON.stringify(payload) });
+            const result = await response.json();
+            return (result.candidates && result.candidates[0]?.content?.parts[0]?.text) || '';
+        }
+
+        async function extractExpenseFromText(rawText, emailContent, sourceLabel) {
+            const categories = "Telco, Utilities, Transport, Unclassified, Insurance, Pets, Groceries, Wedding, Renovation, Hardware, Household, Holidays, Eating out, Services, Clothes, Taxes, Gifts, Education, Leisure, Health & Personal Care";
+            const cleanedEmail = emailContent ? emailContent.replace(/<style[^>]*>.*<\/style>/gs, "").replace(/<[^>]+>/g, ' ').substring(0, 2000) : '';
+            const trimmedText = (rawText || '').substring(0, 8000);
+            const prompt = `Analyze this ${sourceLabel} text${cleanedEmail ? ' (and the originating email body)' : ''}. Is it an expense? If NO, return {"is_expense": false}. If YES, extract: vendor, amount, currency (e.g. USD), date (YYYY-MM-DD), description, category (choose from: ${categories}).
+Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${sourceLabel} text: --- ${trimmedText} ---`;
+            const result = await callGeminiText(prompt);
+            addGeminiLog(`EXTRACT FROM ${sourceLabel.toUpperCase()}`, prompt, 'RESPONSE', result);
+            let parsed = null;
+            try {
+                let text = (result || '').trim().replace(/^```json\s*/, '').replace(/\s*```$/, '');
+                const s = text.indexOf('{'), e = text.lastIndexOf('}');
+                if (s !== -1 && e !== -1) parsed = JSON.parse(text.substring(s, e + 1));
+            } catch (_) {}
+            return parsed;
+        }
+
+        function pushReceiptFromException(ex, data, sourceTagSuffix) {
+            const norm = normalizeReceiptData(data);
+            if (!norm.vendor || !norm.amount) return false;
+            if (!norm.date && ex.emailDate) norm.date = ex.emailDate;
+            const id = `${ex.messageId || 'ex'}_${ex.id}`;
+            pendingReceipts.unshift({
+                ...norm,
+                id,
+                source: 'email',
+                emailNumber: 0, totalEmails: 0,
+                logIndex: geminiLogs.length - 1,
+                emailText: ex.emailText || '',
+                emailSnippet: ex.emailSnippet || '',
+                exceptionSource: sourceTagSuffix
+            });
+            if (ex.messageId) processedMessageIds.add(ex.messageId);
+            renderReviewQueue();
+            return true;
+        }
+
+        async function handleDecryptException(id, password) {
+            const ex = exceptions.find(e => e.id === id);
+            if (!ex || ex.type !== 'encrypted_pdf') return;
+            updateException(id, { status: 'working', statusText: 'Decrypting...' });
+            try {
+                const text = await pdfTextFromBase64(ex.base64Data, password);
+                if (!text.trim()) throw new Error('Decrypted but no text extracted.');
+                updateException(id, { statusText: 'Extracting...' });
+                const data = await extractExpenseFromText(text, ex.emailContent, 'PDF');
+                if (!data || !data.is_expense) throw new Error('Gemini found no expense in the decrypted PDF.');
+                if (!pushReceiptFromException(ex, data, 'decrypted')) throw new Error('Extracted but missing vendor/amount.');
+                updateException(id, { status: 'done', statusText: 'Added to review queue' });
+                logActivity(`Decrypted ${ex.filename}: receipt added to review queue.`, 'success');
+                setTimeout(() => removeException(id), 4000);
+            } catch (err) {
+                const msg = (err && err.name === 'PasswordException') ? 'Wrong password.' : (err.message || 'Decrypt failed.');
+                updateException(id, { status: 'failed', statusText: msg });
+                logActivity(`Decrypt failed for ${ex.filename}: ${msg}`, 'error');
+            }
+        }
+
+        async function handleConstructAndDecrypt(id, values) {
+            const ex = exceptions.find(e => e.id === id);
+            if (!ex || ex.type !== 'encrypted_pdf') return;
+            if (!ex.passwordHint) {
+                showModal('Construct password', 'No password rule was found in the email. Use the direct password input instead.');
+                return;
+            }
+            if (!Object.values(values).some(v => (v || '').trim())) {
+                showModal('Construct password', 'Provide at least one detail (NRIC / DOB / account no.) so the rule can be applied.');
+                return;
+            }
+            updateException(id, { status: 'working', statusText: 'Building password...' });
+            try {
+                const password = await constructPasswordViaGemini(ex.passwordHint, values);
+                if (!password) throw new Error('Gemini did not return a password.');
+                logActivity(`Constructed password for ${ex.filename} using rule from email.`, 'success');
+                await handleDecryptException(id, password);
+            } catch (err) {
+                updateException(id, { status: 'failed', statusText: err.message || 'Construction failed.' });
+                logActivity(`Password construction failed for ${ex.filename}: ${err.message}`, 'error');
+            }
+        }
+
+        async function handleFetchLinkedReceipt(id) {
+            const ex = exceptions.find(e => e.id === id);
+            if (!ex || ex.type !== 'linked_receipt') return;
+            if (!CORS_PROXY_URL) {
+                showModal('Fetch receipt', 'No CORS Proxy URL configured. Add one in the Connections panel — receipt URLs are blocked by browsers without a proxy.');
+                return;
+            }
+            updateException(id, { status: 'working', statusText: 'Fetching...' });
+            try {
+                const proxied = CORS_PROXY_URL + encodeURIComponent(ex.url);
+                const res = await fetch(proxied);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const contentType = (res.headers.get('content-type') || '').toLowerCase();
+                let data = null;
+                if (contentType.includes('application/pdf') || /\.pdf(\?|#|$)/i.test(ex.url)) {
+                    const buf = await res.arrayBuffer();
+                    let binary = '';
+                    const bytes = new Uint8Array(buf);
+                    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+                    const b64 = btoa(binary);
+                    if (isPdfEncrypted(b64)) {
+                        updateException(id, { status: 'failed', statusText: 'Fetched PDF is also encrypted.' });
+                        return;
+                    }
+                    updateException(id, { statusText: 'Extracting from PDF...' });
+                    data = await extractExpenseData(ex.emailContent || '', '', [{ data: b64, filename: ex.url.split('/').pop() || 'linked.pdf' }]);
+                } else {
+                    const html = await res.text();
+                    const text = html.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    updateException(id, { statusText: 'Extracting from page text...' });
+                    data = await extractExpenseFromText(text, ex.emailContent, 'linked page');
+                }
+                if (!data || !data.is_expense) throw new Error('Gemini found no expense at the linked URL.');
+                if (!pushReceiptFromException(ex, data, 'linked')) throw new Error('Extracted but missing vendor/amount.');
+                updateException(id, { status: 'done', statusText: 'Added to review queue' });
+                logActivity(`Fetched linked receipt: added to review queue.`, 'success');
+                setTimeout(() => removeException(id), 4000);
+            } catch (err) {
+                updateException(id, { status: 'failed', statusText: err.message || 'Fetch failed.' });
+                logActivity(`Linked receipt fetch failed: ${err.message}`, 'error');
+            }
+        }
+
         async function scanGmail(options = {}) {
             const startDate = options.startDate || startDateInput.value;
             const endDate = options.endDate || endDateInput.value;
@@ -1346,6 +1719,8 @@
 
                 if (!preservePending) {
                     pendingReceipts = [];
+                    exceptions = [];
+                    renderExceptions();
                 }
                 let scannedCount = 0;
 
@@ -1357,44 +1732,90 @@
                         try {
                             const res = await gapi.client.gmail.users.messages.get({ 'userId': 'me', 'id': msg.id, 'format': 'full' });
                             const content = getEmailBody(res.result);
+                            const meta = getEmailMetadata(res.result);
+                            const emailDateForEx = res.result.internalDate
+                                ? new Date(parseInt(res.result.internalDate)).toISOString().split('T')[0]
+                                : null;
                             const pdfParts = findPdfAttachments(res.result.payload.parts || []);
                             const pdfDataArray = [];
+                            const encryptedPdfs = [];
                             for (const pdf of pdfParts) {
                                 try {
                                     const data = await downloadAttachment(msg.id, pdf.attachmentId);
-                                    pdfDataArray.push({ data, filename: pdf.filename });
+                                    if (isPdfEncrypted(data)) {
+                                        encryptedPdfs.push({ data, filename: pdf.filename });
+                                    } else {
+                                        pdfDataArray.push({ data, filename: pdf.filename });
+                                    }
                                 } catch (e) { console.error('PDF download failed:', e); }
                             }
-                            if (content || pdfDataArray.length > 0) {
-                                const data = await extractExpenseData(content, res.result.snippet, pdfDataArray);
-                                if (data && data.is_expense) {
-                                    const norm = normalizeReceiptData(data);
-                                    const emailDate = res.result.internalDate
-                                        ? new Date(parseInt(res.result.internalDate)).toISOString().split('T')[0]
-                                        : null;
-                                    if (!norm.date && emailDate) {
+                            const receiptLinks = extractReceiptLinks(content);
+
+                            for (const link of receiptLinks) {
+                                addException({
+                                    type: 'linked_receipt',
+                                    messageId: msg.id,
+                                    url: link.url,
+                                    anchorText: link.anchorText,
+                                    emailContent: content,
+                                    emailSnippet: res.result.snippet || '',
+                                    emailDate: emailDateForEx,
+                                    from: meta.from,
+                                    subject: meta.subject
+                                });
+                            }
+
+                            let data = null;
+                            if (content || pdfDataArray.length > 0 || encryptedPdfs.length > 0) {
+                                data = await extractExpenseData(content, res.result.snippet, pdfDataArray, { wantsPasswordHint: encryptedPdfs.length > 0 });
+                            }
+
+                            if (encryptedPdfs.length > 0) {
+                                const hint = (data && typeof data.password_hint === 'string') ? data.password_hint.trim() : '';
+                                for (const ep of encryptedPdfs) {
+                                    addException({
+                                        type: 'encrypted_pdf',
+                                        messageId: msg.id,
+                                        filename: ep.filename,
+                                        base64Data: ep.data,
+                                        passwordHint: hint || null,
+                                        emailContent: content,
+                                        emailText: (res.result.snippet || '').substring(0, 2000),
+                                        emailSnippet: res.result.snippet || '',
+                                        emailDate: emailDateForEx,
+                                        from: meta.from,
+                                        subject: meta.subject
+                                    });
+                                }
+                            }
+
+                            if (data && data.is_expense) {
+                                const norm = normalizeReceiptData(data);
+                                const emailDate = res.result.internalDate
+                                    ? new Date(parseInt(res.result.internalDate)).toISOString().split('T')[0]
+                                    : null;
+                                if (!norm.date && emailDate) {
+                                    norm.date = emailDate;
+                                } else if (norm.date && emailDate) {
+                                    const extractedYear = new Date(norm.date).getFullYear();
+                                    const emailYear = new Date(emailDate).getFullYear();
+                                    if (Math.abs(extractedYear - emailYear) > 1) {
+                                        logActivity(`Date corrected for ${norm.vendor}: ${norm.date} -> ${emailDate} (year off by ${Math.abs(extractedYear - emailYear)})`, 'error');
                                         norm.date = emailDate;
-                                    } else if (norm.date && emailDate) {
-                                        const extractedYear = new Date(norm.date).getFullYear();
-                                        const emailYear = new Date(emailDate).getFullYear();
-                                        if (Math.abs(extractedYear - emailYear) > 1) {
-                                            logActivity(`Date corrected for ${norm.vendor}: ${norm.date} -> ${emailDate} (year off by ${Math.abs(extractedYear - emailYear)})`, 'error');
-                                            norm.date = emailDate;
-                                        }
                                     }
-                                    if (norm.vendor && norm.amount) {
-                                        const cleanedEmailForTooltip = (content || '')
-                                            .replace(/<style[\s\S]*?<\/style>/gi, '')
-                                            .replace(/<script[\s\S]*?<\/script>/gi, '')
-                                            .replace(/<[^>]+>/g, ' ')
-                                            .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-                                            .replace(/\s+/g, ' ')
-                                            .trim()
-                                            .substring(0, 2000);
-                                        pendingReceipts.unshift({ ...norm, id: msg.id, source: 'email', emailNumber: i + idx + 1, totalEmails: allMessages.length, logIndex: geminiLogs.length - 1, emailText: cleanedEmailForTooltip, emailSnippet: res.result.snippet || '' });
-                                        processedMessageIds.add(msg.id);
-                                        renderReviewQueue(); // STREAMING RESTORED
-                                    }
+                                }
+                                if (norm.vendor && norm.amount) {
+                                    const cleanedEmailForTooltip = (content || '')
+                                        .replace(/<style[\s\S]*?<\/style>/gi, '')
+                                        .replace(/<script[\s\S]*?<\/script>/gi, '')
+                                        .replace(/<[^>]+>/g, ' ')
+                                        .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+                                        .replace(/\s+/g, ' ')
+                                        .trim()
+                                        .substring(0, 2000);
+                                    pendingReceipts.unshift({ ...norm, id: msg.id, source: 'email', emailNumber: i + idx + 1, totalEmails: allMessages.length, logIndex: geminiLogs.length - 1, emailText: cleanedEmailForTooltip, emailSnippet: res.result.snippet || '' });
+                                    processedMessageIds.add(msg.id);
+                                    renderReviewQueue(); // STREAMING RESTORED
                                 }
                             }
                         } catch(e) { console.error(e); }
@@ -1406,6 +1827,9 @@
                 }
 
                 logActivity('Scan complete. Checking for duplicates...', 'success');
+                if (exceptions.length > 0) {
+                    logActivity(`${exceptions.length} item(s) need attention — see the panel above the review queue.`, 'success');
+                }
 
                 // Duplicate Check (Run after scan, update UI when done)
                 if (pendingReceipts.length > 0) {
@@ -1495,17 +1919,22 @@
             };
         }
 
-        async function extractExpenseData(emailContent, snippet, pdfDataArray = []) {
+        async function extractExpenseData(emailContent, snippet, pdfDataArray = [], extraOptions = {}) {
             const categories = "Telco, Utilities, Transport, Unclassified, Insurance, Pets, Groceries, Wedding, Renovation, Hardware, Household, Holidays, Eating out, Services, Clothes, Taxes, Gifts, Education, Leisure, Health & Personal Care";
             const hasPdfs = pdfDataArray.length > 0;
+            const wantsPasswordHint = !!extraOptions.wantsPasswordHint;
             const cleanedEmail = emailContent ? emailContent.replace(/<style[^>]*>.*<\/style>/gs, "").replace(/<[^>]+>/g, ' ').substring(0, 3000) : '';
-            const prompt = `Analyze this email${hasPdfs ? ' and its PDF attachment(s)' : ''}. Is it an expense? If NO, return {"is_expense": false}. If YES, extract: vendor, amount, currency (e.g. USD), date (YYYY-MM-DD), description, category (choose from: ${categories}). For the date: use the date the transaction actually happened.
+            const passwordHintInstruction = wantsPasswordHint
+                ? `\nThis email also has a PASSWORD-PROTECTED PDF attachment that we could not read. Inspect the email body for any instruction describing how to construct the PDF password (e.g. "your password is the last 4 digits of your NRIC followed by your date of birth in DDMMYY", "use your account number + DOB"). If a rule is described, copy it verbatim (or paraphrase if it spans multiple lines) into a top-level "password_hint" string field. If no rule is mentioned, return "password_hint": "". Always include this field when this instruction is present.`
+                : '';
+            const passwordHintExample = wantsPasswordHint ? ', "password_hint": "..."' : '';
+            const prompt = `Analyze this email${hasPdfs ? ' and its PDF attachment(s)' : ''}. Is it an expense? If NO, return {"is_expense": false${passwordHintExample}}. If YES, extract: vendor, amount, currency (e.g. USD), date (YYYY-MM-DD), description, category (choose from: ${categories})${passwordHintExample}. For the date: use the date the transaction actually happened.
 - For RECEIPTS (charge already completed — most subscription/payment confirmation emails): use the invoice/receipt/transaction/billing date. Do NOT use a "renews on", "next billing date", or "next charge" date — those refer to a FUTURE charge that has not happened yet.
 - For BILLS / invoices not yet paid: use the payment due date, not the statement/issue date.
 - Examples:
   - "Invoice 26 March 2026 ... Renews 27 April 2026" -> use 2026-03-26 (the invoice was issued/paid on 26 March; 27 April is just the next renewal).
   - Bill says "as of 7 Apr" but "due on 21 Apr" -> use 2026-04-21 (future due date for an unpaid bill).
-  - "Order placed 15 Mar ... ships 18 Mar" -> use 2026-03-15 (the charge happened on the order date).
+  - "Order placed 15 Mar ... ships 18 Mar" -> use 2026-03-15 (the charge happened on the order date).${passwordHintInstruction}
 Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''}${hasPdfs ? ' PDF attachment(s) are provided below.' : ''}`;
 
             try {
