@@ -803,7 +803,7 @@
             try {
                 if (statusEl) statusEl.textContent = 'Loading Toshl tags...';
                 const url = CORS_PROXY_URL + encodeURIComponent('https://api.toshl.com/tags?per_page=500');
-                const res = await fetch(url, { headers: { 'Authorization': `Bearer ${TOSH_API_TOKEN}` } });
+                const res = await fetchWithRetry(url, { headers: { 'Authorization': `Bearer ${TOSH_API_TOKEN}` } });
                 if (!res.ok) {
                     if (statusEl) statusEl.textContent = `Tag fetch failed (HTTP ${res.status}).`;
                     return;
@@ -1144,7 +1144,26 @@
         });
 
         // --- CORE LOGIC ---
-        
+
+        // Fetch wrapper that retries transient network failures (e.g. WebKit's
+        // "Load failed" / Chrome's "Failed to fetch") which are common with public
+        // CORS proxies. HTTP error responses are returned as-is for the caller to handle.
+        async function fetchWithRetry(url, options = {}, { retries = 3, baseDelay = 800 } = {}) {
+            let lastError;
+            for (let attempt = 0; attempt <= retries; attempt++) {
+                try {
+                    return await fetch(url, options);
+                } catch (err) {
+                    lastError = err;
+                    if (attempt < retries) {
+                        const delay = baseDelay * Math.pow(2, attempt);
+                        await new Promise(r => setTimeout(r, delay));
+                    }
+                }
+            }
+            throw lastError;
+        }
+
         async function getExistingToshlEntries(from, to) {
             let allEntries = [];
             let page = 0;
@@ -1163,7 +1182,7 @@
                     const url = `https://api.toshl.com/entries?from=${f(from)}&to=${f(to)}&type=expense&page=${page}&per_page=${perPage}`;
                     const proxyUrl = CORS_PROXY_URL + encodeURIComponent(url);
                     logActivity(`Toshl API page ${page}...`, 'success', 'toshl-fetch');
-                    const response = await fetch(proxyUrl, { headers: { 'Authorization': `Bearer ${TOSH_API_TOKEN}` } });
+                    const response = await fetchWithRetry(proxyUrl, { headers: { 'Authorization': `Bearer ${TOSH_API_TOKEN}` } });
                     if (!response.ok) {
                         const body = await response.text();
                         logActivity(`Toshl fetch failed: HTTP ${response.status} - ${body.substring(0, 100)}`, 'error');
@@ -1177,7 +1196,7 @@
                 logActivity(`Toshl: ${allEntries.length} existing entries found for duplicate check.`, 'success', 'toshl-fetch');
                 return allEntries;
             } catch (error) {
-                logActivity(`Toshl fetch error: ${error.message}`, 'error');
+                logActivity(`Toshl fetch error: ${error.message} (network failure after retries — check CORS proxy/connection)`, 'error');
                 console.error("Toshl Fetch Error:", error);
                 return [];
             }
