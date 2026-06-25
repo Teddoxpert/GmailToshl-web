@@ -1186,7 +1186,9 @@
                     if (!response.ok) {
                         const body = await response.text();
                         logActivity(`Toshl fetch failed: HTTP ${response.status} - ${body.substring(0, 100)}`, 'error');
-                        throw new Error(`Toshl HTTP ${response.status}`);
+                        const httpErr = new Error(`Toshl HTTP ${response.status}`);
+                        httpErr.status = response.status;
+                        throw httpErr;
                     }
                     const data = await response.json();
                     logActivity(`Toshl page ${page}: got ${data.length} entries`, 'success', 'toshl-fetch');
@@ -1196,7 +1198,15 @@
                 logActivity(`Toshl: ${allEntries.length} existing entries found for duplicate check.`, 'success', 'toshl-fetch');
                 return allEntries;
             } catch (error) {
-                logActivity(`Toshl fetch error: ${error.message} (network failure after retries — check CORS proxy/connection)`, 'error');
+                let hint;
+                if (error.status === 401 || error.status === 403) {
+                    hint = ' — Toshl rejected the API token (invalid or expired). Re-enter your Toshl API token.';
+                } else if (error.status) {
+                    hint = ` — Toshl returned HTTP ${error.status}.`;
+                } else {
+                    hint = ' (network failure after retries — check CORS proxy/connection).';
+                }
+                logActivity(`Toshl fetch error: ${error.message}${hint}`, 'error');
                 console.error("Toshl Fetch Error:", error);
                 return [];
             }
