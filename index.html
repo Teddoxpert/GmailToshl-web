@@ -279,6 +279,7 @@
         let gisInited = false;
         
         let pendingReceipts = [];
+        let duplicateCheckError = null;
         let processedMessageIds = new Set();
         let exceptions = [];
         let geminiLogs = [];
@@ -1164,6 +1165,9 @@
             throw lastError;
         }
 
+        // Returns { ok, entries, error }. `ok: false` means the entry list could NOT be
+        // retrieved, which is very different from "there are no existing entries" — callers
+        // must not run duplicate detection against an empty list in that case.
         async function getExistingToshlEntries(from, to) {
             let allEntries = [];
             let page = 0;
@@ -1172,8 +1176,9 @@
             const f = (d) => d.split('T')[0];
 
             if (!CORS_PROXY_URL) {
-                logActivity('Toshl fetch skipped: No CORS Proxy URL configured.', 'error');
-                return [];
+                const msg = 'No CORS Proxy URL configured.';
+                logActivity(`Toshl fetch skipped: ${msg}`, 'error');
+                return { ok: false, entries: [], error: msg };
             }
 
             try {
@@ -1186,7 +1191,11 @@
                     if (!response.ok) {
                         const body = await response.text();
                         logActivity(`Toshl fetch failed: HTTP ${response.status} - ${body.substring(0, 100)}`, 'error');
-                        throw new Error(`Toshl HTTP ${response.status}`);
+                        const err = new Error(response.status === 401 || response.status === 403
+                            ? `Toshl rejected the API token (HTTP ${response.status}). Open Settings and paste a valid Toshl personal token.`
+                            : `Toshl API returned HTTP ${response.status}.`);
+                        err.httpStatus = response.status;
+                        throw err;
                     }
                     const data = await response.json();
                     logActivity(`Toshl page ${page}: got ${data.length} entries`, 'success', 'toshl-fetch');
@@ -1194,12 +1203,22 @@
                     if (data.length < perPage) hasMore = false; else page++;
                 }
                 logActivity(`Toshl: ${allEntries.length} existing entries found for duplicate check.`, 'success', 'toshl-fetch');
-                return allEntries;
+                return { ok: true, entries: allEntries, error: null };
             } catch (error) {
-                logActivity(`Toshl fetch error: ${error.message} (network failure after retries — check CORS proxy/connection)`, 'error');
+                const suffix = error.httpStatus ? '' : ' (network failure after retries — check CORS proxy/connection)';
+                logActivity(`Toshl fetch error: ${error.message}${suffix}`, 'error');
                 console.error("Toshl Fetch Error:", error);
-                return [];
+                return { ok: false, entries: [], error: error.message };
             }
+        }
+
+        // Applies the outcome of a Toshl fetch to a set of receipts. When the fetch failed we
+        // must not report "0 duplicates" — that silently invites double-posting — so the
+        // receipts are flagged and a banner is shown above the review queue.
+        function markDuplicateCheckUnavailable(receipts, reason) {
+            receipts.forEach(r => { r.duplicateCheckFailed = true; r.isDuplicate = false; r.duplicateOf = null; });
+            duplicateCheckError = reason;
+            logActivity(`Duplicate check NOT performed: ${reason} Approve with care — existing Toshl entries could not be compared.`, 'error');
         }
 
         function escapeHtml(s) {
@@ -1238,7 +1257,7 @@
 
         async function detectDuplicatesBatch(newReceipts, existingEntries) {
             if (!newReceipts.length || !existingEntries.length) {
-                logActivity(`Duplicate skip: ${newReceipts.length} receipts vs ${existingEntries.length} existing. Need both > 0.`, 'error');
+                logActivity(`Nothing to compare: ${newReceipts.length} new receipt(s) vs ${existingEntries.length} existing Toshl entry(ies).`, 'success');
                 return [];
             }
             logActivity(`Comparing ${newReceipts.length} receipts against ${existingEntries.length} Toshl entries...`, 'success');
@@ -1922,18 +1941,25 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
                     const bufferFrom = new Date(new Date(fetchFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
                     const bufferTo = new Date(new Date(fetchTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
                     logActivity(`Toshl fetch range expanded: ${bufferFrom} to ${bufferTo}`, 'success');
-                    const existing = await getExistingToshlEntries(bufferFrom, bufferTo);
-                    const duplicateIds = await detectDuplicatesBatch(pendingReceipts, existing);
-                    
-                    // Update flags
-                    pendingReceipts = pendingReceipts.map(r => {
-                        const isDup = duplicateIds.includes(r.id);
-                        return { ...r, isDuplicate: isDup, duplicateOf: isDup ? findToshlMatch(r, existing) : null };
-                    });
-                    
-                    // Final Render with Duplicate Warnings
-                    renderReviewQueue();
-                    logActivity(`Duplicate check done. Found ${duplicateIds.length} matches.`, 'success');
+                    const fetchResult = await getExistingToshlEntries(bufferFrom, bufferTo);
+                    if (!fetchResult.ok) {
+                        markDuplicateCheckUnavailable(pendingReceipts, fetchResult.error);
+                        renderReviewQueue();
+                    } else {
+                        duplicateCheckError = null;
+                        const existing = fetchResult.entries;
+                        const duplicateIds = await detectDuplicatesBatch(pendingReceipts, existing);
+
+                        // Update flags
+                        pendingReceipts = pendingReceipts.map(r => {
+                            const isDup = duplicateIds.includes(r.id);
+                            return { ...r, duplicateCheckFailed: false, isDuplicate: isDup, duplicateOf: isDup ? findToshlMatch(r, existing) : null };
+                        });
+
+                        // Final Render with Duplicate Warnings
+                        renderReviewQueue();
+                        logActivity(`Duplicate check done. Found ${duplicateIds.length} matches.`, 'success');
+                    }
 
                     await crossReferenceReceipts();
                 }
@@ -2263,14 +2289,23 @@ Rules:
                     logActivity(`Total: ${allTransactions.length} transactions. Checking duplicates against Toshl...`, 'success', 'stmt-status');
                     const bufferFrom = new Date(new Date(stmtFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
                     const bufferTo = new Date(new Date(stmtTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
-                    const existing = await getExistingToshlEntries(bufferFrom, bufferTo);
-                    const duplicateIds = await detectDuplicatesBatch(allTransactions, existing);
-                    allTransactions.forEach(tx => {
-                        tx.isDuplicate = duplicateIds.includes(tx.id);
-                        tx.duplicateOf = tx.isDuplicate ? findToshlMatch(tx, existing) : null;
-                    });
-                    renderReviewQueue();
-                    logActivity(`Statement analysis complete. ${allTransactions.length} transactions, ${duplicateIds.length} duplicates.`, 'success', 'stmt-status');
+                    const fetchResult = await getExistingToshlEntries(bufferFrom, bufferTo);
+                    if (!fetchResult.ok) {
+                        markDuplicateCheckUnavailable(allTransactions, fetchResult.error);
+                        renderReviewQueue();
+                        logActivity(`Statement analysis complete: ${allTransactions.length} transactions, duplicate check unavailable.`, 'error', 'stmt-status');
+                    } else {
+                        duplicateCheckError = null;
+                        const existing = fetchResult.entries;
+                        const duplicateIds = await detectDuplicatesBatch(allTransactions, existing);
+                        allTransactions.forEach(tx => {
+                            tx.duplicateCheckFailed = false;
+                            tx.isDuplicate = duplicateIds.includes(tx.id);
+                            tx.duplicateOf = tx.isDuplicate ? findToshlMatch(tx, existing) : null;
+                        });
+                        renderReviewQueue();
+                        logActivity(`Statement analysis complete. ${allTransactions.length} transactions, ${duplicateIds.length} duplicates.`, 'success', 'stmt-status');
+                    }
                     await crossReferenceReceipts();
                 }
 
@@ -2382,6 +2417,7 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                         statementFile: stmtItem.statementFile || '',
                         isDuplicate: stmtItem.isDuplicate || emailItem.isDuplicate,
                         duplicateOf: stmtItem.duplicateOf || emailItem.duplicateOf || null,
+                        duplicateCheckFailed: !!(stmtItem.duplicateCheckFailed || emailItem.duplicateCheckFailed),
                         emailNumber: emailItem.emailNumber,
                         totalEmails: emailItem.totalEmails,
                         logIndex: emailItem.logIndex,
@@ -2481,6 +2517,12 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                 return;
             }
             reviewPlaceholder.style.display = 'none';
+            if (duplicateCheckError && pendingReceipts.some(r => r.duplicateCheckFailed)) {
+                const warn = document.createElement('div');
+                warn.className = 'mb-4 p-3 rounded-lg border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-900/30 text-red-800 dark:text-red-200 text-sm';
+                warn.innerHTML = `<i class="fas fa-triangle-exclamation mr-2"></i><strong>Duplicate check did not run.</strong> ${escapeHtml(duplicateCheckError)} These items were <em>not</em> compared against your existing Toshl entries, so approving them may create duplicates.`;
+                reviewQueueContainer.appendChild(warn);
+            }
             pendingReceipts.sort((a, b) => b.emailNumber - a.emailNumber).forEach(receipt => {
                 const card = document.createElement('div');
                 const bgClass = receipt.isDuplicate ? 'bg-yellow-50 dark:bg-yellow-900/30 border-yellow-200 dark:border-yellow-700' : 'bg-gray-50 dark:bg-gray-700 border-gray-200 dark:border-gray-600';
@@ -2509,6 +2551,9 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                         <span class="bg-yellow-200 dark:bg-yellow-800 text-yellow-800 dark:text-yellow-200 text-xs px-2 py-1 rounded-full font-bold cursor-help inline-block"><i class="fas fa-exclamation-triangle mr-1"></i> Potential Duplicate</span>
                         <div class="dup-tooltip pointer-events-none opacity-0 group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity duration-150 absolute z-30 left-0 top-full mt-1 w-72 bg-gray-900 dark:bg-gray-950 border border-gray-700 rounded-lg p-3 text-xs text-white shadow-xl">${tooltipBody}</div>
                     </span>`;
+                }
+                if (receipt.duplicateCheckFailed) {
+                    badges += `<span class="inline-block bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-200 text-xs px-2 py-1 rounded-full font-bold mb-2 mr-1" title="Existing Toshl entries could not be fetched"><i class="fas fa-question-circle mr-1"></i> Duplicate check unavailable</span>`;
                 }
                 if (isCombined) {
                     badges += `<span class="inline-block bg-blue-100 dark:bg-blue-900 text-blue-700 dark:text-blue-200 text-xs px-2 py-1 rounded-full font-bold mb-2 mr-1"><i class="fas fa-link mr-1"></i> Verified (Statement + Email)</span>`;
