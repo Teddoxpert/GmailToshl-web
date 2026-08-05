@@ -2586,8 +2586,10 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                 warn.innerHTML = `<i class="fas fa-triangle-exclamation mr-2"></i><strong>Duplicate check did not run.</strong> ${escapeHtml(duplicateCheckError)} These items were <em>not</em> compared against your existing Toshl entries, so approving them may create duplicates.`;
                 reviewQueueContainer.appendChild(warn);
             }
+            // Chronological, oldest first. Statement rows carry no meaningful emailNumber —
+            // sorting on it left dates jumbled — so date is the primary key throughout.
             const visible = pendingReceipts
-                .sort((a, b) => b.emailNumber - a.emailNumber)
+                .sort(byDateThenVendor)
                 .filter(r => reviewFilter === 'all'
                     || (reviewFilter === 'duplicates' ? r.isDuplicate : !r.isDuplicate));
 
@@ -2743,6 +2745,16 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
             return (vendor || '').toLowerCase().replace(/[^a-z0-9]/g, '');
         }
 
+        function byDateThenVendor(a, b) {
+            const da = a.date || '', db = b.date || '';
+            if (da !== db) {
+                if (!da) return 1;          // undated items sink to the bottom
+                if (!db) return -1;
+                return da < db ? -1 : 1;
+            }
+            return (a.vendor || '').localeCompare(b.vendor || '');
+        }
+
         function groupReceipts(receipts) {
             const groups = new Map();
             receipts.forEach(r => {
@@ -2750,7 +2762,11 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                 if (!groups.has(key)) groups.set(key, { key, items: [] });
                 groups.get(key).items.push(r);
             });
-            return [...groups.values()];
+            // Each group sits at the position of its earliest charge, so a grouped card does
+            // not jump out of the chronological run of ungrouped ones around it.
+            return [...groups.values()]
+                .map(g => ({ ...g, items: g.items.sort(byDateThenVendor) }))
+                .sort((x, y) => byDateThenVendor(x.items[0], y.items[0]));
         }
 
         function buildGroupCard(group) {
@@ -2774,9 +2790,11 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                 groupBadges += `<span class="inline-block bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-200 text-xs px-2 py-1 rounded-full font-bold"><i class="fas fa-question-circle mr-1"></i> Duplicate check unavailable</span>`;
             }
 
-            const dates = items.map(r => r.date).filter(Boolean).sort().reverse();
+            const dates = items.map(r => r.date).filter(Boolean).sort();
+            // Beyond a few dates, listing the first N hides the most recent charge — show the
+            // span instead so the card still says when this recurring expense ran.
             const dateSummary = dates.length > 3
-                ? `${dates.slice(0, 3).join(', ')} +${dates.length - 3} more`
+                ? `${dates[0]} → ${dates[dates.length - 1]}`
                 : dates.join(', ');
 
             const rows = items.map(r => {
