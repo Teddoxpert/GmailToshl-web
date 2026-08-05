@@ -2954,14 +2954,14 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
 
         async function handleApprove(id) {
             const btn = document.getElementById(`btn-${id}`);
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            if (btn) btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
             const r = pendingReceipts.find(x => x.id === id);
             if (await postToToshl(r)) {
                 logActivity(`Added ${r.vendor}`, 'success');
                 pendingReceipts = pendingReceipts.filter(x => x.id !== id);
                 renderReviewQueue();
             } else {
-                btn.innerHTML = '<i class="fas fa-check"></i>';
+                if (btn) btn.innerHTML = '<i class="fas fa-check"></i>';
             }
         }
         
@@ -2970,13 +2970,53 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
             renderReviewQueue();
         }
 
+        // Turns a gapi error into something worth putting in the activity log. gapi rejects
+        // with {status, result:{error:{code,message}}} rather than a normal Error.
+        function describeGapiError(e) {
+            const status = e?.status || e?.result?.error?.code || 0;
+            const detail = e?.result?.error?.message || e?.message || 'unknown error';
+            if (status === 401) return `HTTP 401 — Google sign-in expired. ${detail}`;
+            if (status === 403) return `HTTP 403 — Gmail permission denied (needs gmail.modify). ${detail}`;
+            if (status === 404) return `HTTP 404 — message not found in Gmail (already deleted?). ${detail}`;
+            return status ? `HTTP ${status} — ${detail}` : detail;
+        }
+
+        // GIS access tokens last about an hour and this app never refreshed one, so any
+        // delete attempted late in a long review session failed with a 401. Ask for a fresh
+        // token without re-prompting; the user only sees a dialog if consent actually lapsed.
+        function refreshGoogleToken() {
+            return new Promise((resolve, reject) => {
+                if (!tokenClient) return reject(new Error('Google is not connected.'));
+                const previousCallback = tokenClient.callback;
+                tokenClient.callback = (resp) => {
+                    tokenClient.callback = previousCallback;
+                    if (resp.error) reject(new Error(`Google re-authorization failed: ${resp.error}`));
+                    else { isGoogleConnected = true; resolve(resp); }
+                };
+                try {
+                    tokenClient.requestAccessToken({ prompt: '' });
+                } catch (err) {
+                    tokenClient.callback = previousCallback;
+                    reject(err);
+                }
+            });
+        }
+
         async function trashEmail(messageId) {
-            await gapi.client.gmail.users.messages.trash({userId: 'me', id: messageId});
+            try {
+                await gapi.client.gmail.users.messages.trash({ userId: 'me', id: messageId });
+            } catch (e) {
+                const status = e?.status || e?.result?.error?.code;
+                if (status !== 401 && status !== 403) throw e;
+                logActivity('Google sign-in expired — refreshing and retrying the delete...', 'success');
+                await refreshGoogleToken();
+                await gapi.client.gmail.users.messages.trash({ userId: 'me', id: messageId });
+            }
         }
 
         async function handleApproveAndDelete(id) {
             const btn = document.getElementById(`btn-ad-${id}`);
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            if (btn) btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
             const r = pendingReceipts.find(x => x.id === id);
             if (await postToToshl(r)) {
                 try {
@@ -2984,24 +3024,25 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
                     logActivity(`Added ${r.vendor} (email deleted)`, 'success');
                 } catch (e) {
                     console.error('Failed to trash email:', e);
-                    logActivity(`Added ${r.vendor} (email delete failed)`, 'error');
+                    logActivity(`Added ${r.vendor} to Toshl, but the email could not be deleted: ${describeGapiError(e)} — it is still in Gmail.`, 'error');
                 }
                 pendingReceipts = pendingReceipts.filter(x => x.id !== id);
                 renderReviewQueue();
             } else {
-                btn.innerHTML = '<i class="fas fa-check"></i><i class="fas fa-trash ml-1 text-xs"></i>';
+                if (btn) btn.innerHTML = '<i class="fas fa-check"></i><i class="fas fa-trash ml-1 text-xs"></i>';
             }
         }
 
         async function handleRejectAndDelete(id) {
             const btn = document.getElementById(`btn-rd-${id}`);
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            if (btn) btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
             try {
+                const r = pendingReceipts.find(x => x.id === id);
                 await trashEmail(id);
-                logActivity(`Rejected (email deleted)`, 'success');
+                logActivity(`Rejected ${r?.vendor || ''} (email deleted)`.replace(/\s+/g, ' '), 'success');
             } catch (e) {
                 console.error('Failed to trash email:', e);
-                logActivity(`Rejected (email delete failed)`, 'error');
+                logActivity(`Rejected, but the email could not be deleted: ${describeGapiError(e)} — it is still in Gmail.`, 'error');
             }
             pendingReceipts = pendingReceipts.filter(x => x.id !== id);
             renderReviewQueue();
