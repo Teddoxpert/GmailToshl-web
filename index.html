@@ -205,6 +205,16 @@
                 </div>
 
                 <div class="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md">
+                    <h2 class="text-xl font-bold mb-4">Duplicate Check</h2>
+                    <p class="text-xs text-gray-400 dark:text-gray-500 mb-3">Re-compare every pending expense — from emails, statements, or both — against your Toshl entries.</p>
+                    <button id="recheck-duplicates-btn" class="w-full bg-gray-400 text-white font-bold py-3 px-4 rounded-lg flex items-center justify-center cursor-not-allowed" disabled>
+                        <i class="fas fa-rotate mr-2"></i>
+                        <span id="recheck-btn-text">Re-run Duplicate Check</span>
+                    </button>
+                    <p id="recheck-helper-text" class="text-xs text-gray-400 dark:text-gray-500 mt-3 text-center">Connect Toshl and scan for receipts to enable.</p>
+                </div>
+
+                <div class="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-md">
                     <h2 class="text-xl font-bold mb-4">Activity Log</h2>
                     <div id="activity-log" class="space-y-3 max-h-60 overflow-y-auto pr-2">
                         <p class="text-gray-400 dark:text-gray-500 text-sm">No activity yet.</p>
@@ -359,6 +369,9 @@
         const autoScanEmailsCheckbox = document.getElementById('auto-scan-emails-checkbox');
         const analyzeBtnText = document.getElementById('analyze-btn-text');
         const statementHelperText = document.getElementById('statement-helper-text');
+        const recheckDuplicatesBtn = document.getElementById('recheck-duplicates-btn');
+        const recheckBtnText = document.getElementById('recheck-btn-text');
+        const recheckHelperText = document.getElementById('recheck-helper-text');
 
         let isGoogleConnected = false;
 
@@ -942,6 +955,7 @@
             }
 
             updateStatementBtnState();
+            updateRecheckBtnState();
         }
 
         function updateStatementBtnState() {
@@ -1135,6 +1149,7 @@
         scanGmailBtn.addEventListener('click', scanGmail);
 
         statementFileInput.addEventListener('change', handleStatementFileChange);
+        recheckDuplicatesBtn.addEventListener('click', handleRecheckDuplicates);
         analyzeStatementsBtn.addEventListener('click', () => {
             const hasFiles = statementFileInput.files && statementFileInput.files.length > 0;
             if (!hasFiles) {
@@ -1219,6 +1234,88 @@
             receipts.forEach(r => { r.duplicateCheckFailed = true; r.isDuplicate = false; r.duplicateOf = null; });
             duplicateCheckError = reason;
             logActivity(`Duplicate check NOT performed: ${reason} Approve with care — existing Toshl entries could not be compared.`, 'error');
+        }
+
+        // Runs the Toshl duplicate check over `receipts` (email, statement, or both) and
+        // writes the verdict back onto those receipt objects. The fetch window spans every
+        // receipt date, widened by an optional caller range and a 7-day buffer either side.
+        // Returns the match count, or null when the check could not run.
+        async function runDuplicateCheck(receipts, { rangeStart = null, rangeEnd = null } = {}) {
+            const dates = receipts.map(r => r.date).filter(Boolean).sort();
+            if (!dates.length) {
+                logActivity('Duplicate check skipped: no dated expenses to compare.', 'error');
+                return null;
+            }
+            let from = dates[0];
+            let to = dates[dates.length - 1];
+            if (rangeStart && rangeStart < from) from = rangeStart;
+            if (rangeEnd && rangeEnd > to) to = rangeEnd;
+            const bufferFrom = new Date(new Date(from).getTime() - 7 * 86400000).toISOString().split('T')[0];
+            const bufferTo = new Date(new Date(to).getTime() + 7 * 86400000).toISOString().split('T')[0];
+            logActivity(`Toshl fetch range expanded: ${bufferFrom} to ${bufferTo}`, 'success');
+
+            const fetchResult = await getExistingToshlEntries(bufferFrom, bufferTo);
+            if (!fetchResult.ok) {
+                markDuplicateCheckUnavailable(receipts, fetchResult.error);
+                renderReviewQueue();
+                return null;
+            }
+            duplicateCheckError = null;
+            const existing = fetchResult.entries;
+            const duplicateIds = await detectDuplicatesBatch(receipts, existing);
+            receipts.forEach(r => {
+                r.duplicateCheckFailed = false;
+                r.isDuplicate = duplicateIds.includes(r.id);
+                r.duplicateOf = r.isDuplicate ? findToshlMatch(r, existing) : null;
+            });
+            renderReviewQueue();
+            logActivity(`Duplicate check done. Found ${duplicateIds.length} matches.`, 'success');
+            return duplicateIds.length;
+        }
+
+        // Side-panel button: re-check everything currently in the review queue, whatever
+        // its source, without re-scanning Gmail or re-parsing statements.
+        async function handleRecheckDuplicates() {
+            if (!pendingReceipts.length) {
+                logActivity('Nothing to re-check — the review queue is empty.', 'error');
+                return;
+            }
+            const bySource = pendingReceipts.reduce((acc, r) => {
+                acc[r.source || 'email'] = (acc[r.source || 'email'] || 0) + 1;
+                return acc;
+            }, {});
+            const summary = Object.entries(bySource).map(([s, n]) => `${n} ${s}`).join(', ');
+            recheckDuplicatesBtn.disabled = true;
+            recheckBtnText.textContent = 'Checking...';
+            recheckDuplicatesBtn.querySelector('i').className = 'fas fa-spinner fa-spin mr-2';
+            try {
+                logActivity(`Re-running duplicate check on ${pendingReceipts.length} pending expense(s) (${summary})...`, 'success');
+                await runDuplicateCheck(pendingReceipts);
+            } catch (err) {
+                console.error('Duplicate re-check failed:', err);
+                logActivity(`Duplicate re-check failed: ${err.message}`, 'error');
+            } finally {
+                recheckBtnText.textContent = 'Re-run Duplicate Check';
+                recheckDuplicatesBtn.querySelector('i').className = 'fas fa-rotate mr-2';
+                updateRecheckBtnState();
+            }
+        }
+
+        function updateRecheckBtnState() {
+            const hasToshl = TOSH_API_TOKEN && TOSH_API_TOKEN.length > 5 && CORS_PROXY_URL;
+            const hasReceipts = pendingReceipts.length > 0;
+            if (hasToshl && hasReceipts) {
+                recheckDuplicatesBtn.disabled = false;
+                recheckHelperText.style.display = 'none';
+                recheckDuplicatesBtn.className = 'w-full bg-amber-600 text-white font-bold py-3 px-4 rounded-lg hover:bg-amber-700 transition duration-300 flex items-center justify-center cursor-pointer';
+            } else {
+                recheckDuplicatesBtn.disabled = true;
+                recheckHelperText.style.display = 'block';
+                recheckHelperText.textContent = hasToshl
+                    ? 'Scan emails or analyze a statement first — nothing pending to check.'
+                    : 'Connect Toshl (with a CORS proxy) to enable.';
+                recheckDuplicatesBtn.className = 'w-full bg-gray-400 text-white font-bold py-3 px-4 rounded-lg flex items-center justify-center cursor-not-allowed';
+            }
         }
 
         function escapeHtml(s) {
@@ -1934,33 +2031,7 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''} ${
 
                 // Duplicate Check (Run after scan, update UI when done)
                 if (pendingReceipts.length > 0) {
-                    // Expand date range to cover all receipt dates (+ 7 day buffer)
-                    const allDates = pendingReceipts.map(r => r.date).filter(Boolean).sort();
-                    const fetchFrom = allDates[0] < startDate ? allDates[0] : startDate;
-                    const fetchTo = allDates[allDates.length - 1] > endDate ? allDates[allDates.length - 1] : endDate;
-                    const bufferFrom = new Date(new Date(fetchFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
-                    const bufferTo = new Date(new Date(fetchTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
-                    logActivity(`Toshl fetch range expanded: ${bufferFrom} to ${bufferTo}`, 'success');
-                    const fetchResult = await getExistingToshlEntries(bufferFrom, bufferTo);
-                    if (!fetchResult.ok) {
-                        markDuplicateCheckUnavailable(pendingReceipts, fetchResult.error);
-                        renderReviewQueue();
-                    } else {
-                        duplicateCheckError = null;
-                        const existing = fetchResult.entries;
-                        const duplicateIds = await detectDuplicatesBatch(pendingReceipts, existing);
-
-                        // Update flags
-                        pendingReceipts = pendingReceipts.map(r => {
-                            const isDup = duplicateIds.includes(r.id);
-                            return { ...r, duplicateCheckFailed: false, isDuplicate: isDup, duplicateOf: isDup ? findToshlMatch(r, existing) : null };
-                        });
-
-                        // Final Render with Duplicate Warnings
-                        renderReviewQueue();
-                        logActivity(`Duplicate check done. Found ${duplicateIds.length} matches.`, 'success');
-                    }
-
+                    await runDuplicateCheck(pendingReceipts, { rangeStart: startDate, rangeEnd: endDate });
                     await crossReferenceReceipts();
                 }
 
@@ -2287,24 +2358,11 @@ Rules:
                     logActivity(`Statement + email consolidation complete (${allTransactions.length} stmt transactions).`, 'success', 'stmt-status');
                 } else {
                     logActivity(`Total: ${allTransactions.length} transactions. Checking duplicates against Toshl...`, 'success', 'stmt-status');
-                    const bufferFrom = new Date(new Date(stmtFrom).getTime() - 7 * 86400000).toISOString().split('T')[0];
-                    const bufferTo = new Date(new Date(stmtTo).getTime() + 7 * 86400000).toISOString().split('T')[0];
-                    const fetchResult = await getExistingToshlEntries(bufferFrom, bufferTo);
-                    if (!fetchResult.ok) {
-                        markDuplicateCheckUnavailable(allTransactions, fetchResult.error);
-                        renderReviewQueue();
+                    const matches = await runDuplicateCheck(allTransactions, { rangeStart: stmtFrom, rangeEnd: stmtTo });
+                    if (matches === null) {
                         logActivity(`Statement analysis complete: ${allTransactions.length} transactions, duplicate check unavailable.`, 'error', 'stmt-status');
                     } else {
-                        duplicateCheckError = null;
-                        const existing = fetchResult.entries;
-                        const duplicateIds = await detectDuplicatesBatch(allTransactions, existing);
-                        allTransactions.forEach(tx => {
-                            tx.duplicateCheckFailed = false;
-                            tx.isDuplicate = duplicateIds.includes(tx.id);
-                            tx.duplicateOf = tx.isDuplicate ? findToshlMatch(tx, existing) : null;
-                        });
-                        renderReviewQueue();
-                        logActivity(`Statement analysis complete. ${allTransactions.length} transactions, ${duplicateIds.length} duplicates.`, 'success', 'stmt-status');
+                        logActivity(`Statement analysis complete. ${allTransactions.length} transactions, ${matches} duplicates.`, 'success', 'stmt-status');
                     }
                     await crossReferenceReceipts();
                 }
@@ -2510,6 +2568,7 @@ IMPORTANT: Return ONLY the JSON array, no code, no explanations.`;
 
         // --- RENDERERS ---
         function renderReviewQueue() {
+            updateRecheckBtnState();
             reviewQueueContainer.innerHTML = '';
             if (pendingReceipts.length === 0) {
                 reviewQueueContainer.appendChild(reviewPlaceholder);
