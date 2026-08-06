@@ -2242,6 +2242,48 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''}${h
             }
         }
 
+        // Banks print the card header once at the top of each card's section. UOB and
+        // Citi happen to repeat it in the page header, but DBS does not — so a section
+        // that runs across a page boundary leaves the rows on the later page with no
+        // visible card. Splitting there would strand them, or worse, attach them to the
+        // next card header further down the page. Walk the text once and record, for
+        // every page, which card was in force at the end of the previous page, so a
+        // chunk can be told what it inherited. Returns [] when PDF.js is unavailable.
+        const CARD_HEADER_RE = /\b\d{4}[- ]\d{4}[- ]\d{4}[- ](\d{4})\b/;
+        const TX_ROW_RE = /^\d{2} [A-Z]{3}\b/;
+
+        async function pdfCardCarryOver(base64Data) {
+            if (!window.pdfjsLib) return [];
+            try {
+                const pdf = await pdfjsLib.getDocument({ data: base64ToBytes(base64Data) }).promise;
+                const carry = [null];   // carry[p] set only when page p NEEDS the hint (1-indexed)
+                let active = null;
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    const entering = active;
+                    let seenHeader = false, orphanRow = false;
+                    const content = await (await pdf.getPage(p)).getTextContent();
+                    const rows = {};
+                    for (const item of content.items) {
+                        const y = Math.round(item.transform[5]);
+                        (rows[y] = rows[y] || []).push([item.transform[4], item.str]);
+                    }
+                    Object.keys(rows).map(Number).sort((a, b) => b - a).forEach(y => {
+                        const line = rows[y].sort((a, b) => a[0] - b[0]).map(s => s[1]).join(' ').replace(/\s+/g, ' ').trim();
+                        const match = line.match(CARD_HEADER_RE);
+                        if (match && !TX_ROW_RE.test(line)) { active = match[1]; seenHeader = true; }
+                        else if (TX_ROW_RE.test(line) && !seenHeader) orphanRow = true;
+                    });
+                    // Only pages that open with rows predating any header on them are
+                    // ambiguous once detached from what came before.
+                    carry[p] = orphanRow ? entering : null;
+                }
+                return carry;
+            } catch (err) {
+                console.error('pdfCardCarryOver:', err);
+                return [];
+            }
+        }
+
         // Pull every complete {...} object out of a truncated "transactions" array.
         // A cut-off response still contains dozens of valid rows; this keeps them.
         function salvageTransactions(text) {
@@ -2394,8 +2436,11 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''}${h
 
         function buildStatementPrompt(excerpt) {
             const categories = "Telco, Utilities, Transport, Unclassified, Insurance, Pets, Groceries, Wedding, Renovation, Hardware, Household, Holidays, Eating out, Services, Clothes, Taxes, Gifts, Education, Leisure, Health & Personal Care";
+            const carry = excerpt && excerpt.carryCard
+                ? ` The preceding pages ended inside the section for the card ending ${excerpt.carryCard}: any transaction here that appears BEFORE the first card header on these pages belongs to card ${excerpt.carryCard}.`
+                : '';
             const scope = excerpt
-                ? `\nIMPORTANT: this PDF is an EXCERPT — pages ${excerpt.first}-${excerpt.last} of a ${excerpt.total}-page statement. Extract every transaction visible here. Ignore the page numbers printed on the pages themselves. Do not worry that the running totals or opening/closing balances look wrong, and do not invent transactions from pages you cannot see; the remaining pages are processed separately.\n`
+                ? `\nIMPORTANT: this PDF is an EXCERPT — pages ${excerpt.first}-${excerpt.last} of a ${excerpt.total}-page statement. Extract every transaction visible here. Ignore the page numbers printed on the pages themselves. Do not worry that the running totals or opening/closing balances look wrong, and do not invent transactions from pages you cannot see; the remaining pages are processed separately.${carry}\n`
                 : '';
             const prompt = `You are analyzing a bank or credit card statement PDF. Extract ALL individual transaction line items that are charges/expenses (NOT payments, credits, or refunds).
 ${scope}
@@ -2439,7 +2484,7 @@ Rules:
             return chunks;
         }
 
-        async function extractStatementChunk(pdf, chunk, pageCount, acc, depth) {
+        async function extractStatementChunk(pdf, chunk, pageCount, carry, acc, depth) {
             const label = chunk ? `pages ${chunk.first}-${chunk.last}` : 'all pages';
 
             let payload = pdf;
@@ -2455,7 +2500,9 @@ Rules:
 
             let res;
             try {
-                const prompt = buildStatementPrompt(chunk ? { first: chunk.first, last: chunk.last, total: pageCount } : null);
+                const prompt = buildStatementPrompt(chunk
+                    ? { first: chunk.first, last: chunk.last, total: pageCount, carryCard: (carry || [])[chunk.first] || null }
+                    : null);
                 const reply = await callStatementGemini(prompt, [payload], chunk ? `(${label})` : '');
                 res = parseStatementPayload(reply.text);
                 res.truncated = reply.finishReason === 'MAX_TOKENS' || !res.complete;
@@ -2486,8 +2533,8 @@ Rules:
             const last = chunk ? chunk.last : pageCount;
             const mid = Math.floor((first + last) / 2);
             logActivity(`${pdf.filename}: ${label} exceeded the response limit (recovered ${added}) — retrying as two smaller parts.`, 'success', 'stmt-status');
-            await extractStatementChunk(pdf, { first, last: mid }, pageCount, acc, depth + 1);
-            await extractStatementChunk(pdf, { first: mid + 1, last }, pageCount, acc, depth + 1);
+            await extractStatementChunk(pdf, { first, last: mid }, pageCount, carry, acc, depth + 1);
+            await extractStatementChunk(pdf, { first: mid + 1, last }, pageCount, carry, acc, depth + 1);
         }
 
         async function extractStatementData(pdfDataArray) {
@@ -2496,12 +2543,14 @@ Rules:
             for (const pdf of pdfDataArray) {
                 const pageCount = await pdfPageCount(pdf.data);
                 const chunks = planStatementChunks(pageCount);
+                // Only needed when we actually split — a single call sees every header.
+                const carry = chunks.length > 1 ? await pdfCardCarryOver(pdf.data) : [];
                 if (chunks.length > 1) {
                     logActivity(`${pdf.filename}: ${pageCount} pages — analyzing in ${chunks.length} parts.`, 'success', 'stmt-status');
                 }
                 for (let i = 0; i < chunks.length; i++) {
                     if (i > 0) await new Promise(r => setTimeout(r, 1000));
-                    await extractStatementChunk(pdf, chunks[i], pageCount, acc, 0);
+                    await extractStatementChunk(pdf, chunks[i], pageCount, carry, acc, 0);
                 }
             }
 
