@@ -9,6 +9,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script>
         if (window.pdfjsLib) {
             pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.worker.min.js';
@@ -271,6 +272,12 @@
         const GMAIL_DISCOVERY_DOC = 'https://www.googleapis.com/discovery/v1/apis/gmail/v1/rest';
         const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/cloud-platform';
         const MAX_STATEMENT_PDFS = 5;
+        // Gemini shares one output-token budget between reasoning and the JSON it writes,
+        // so a long statement can be cut off mid-object (finishReason MAX_TOKENS). Split
+        // anything past this many pages into separate calls up front.
+        const STATEMENT_PAGES_PER_CHUNK = 12;
+        const STATEMENT_MAX_OUTPUT_TOKENS = 65536;
+        const STATEMENT_MAX_SPLIT_DEPTH = 6;
 
         // --- STATE & INITIALIZATION ---
         let TOSH_API_TOKEN = '';
@@ -2189,10 +2196,209 @@ Return minified JSON.${cleanedEmail ? ` Email: --- ${cleanedEmail} ---` : ''}${h
             return results;
         }
 
-        async function extractStatementData(pdfDataArray) {
-            const categories = "Telco, Utilities, Transport, Unclassified, Insurance, Pets, Groceries, Wedding, Renovation, Hardware, Household, Holidays, Eating out, Services, Clothes, Taxes, Gifts, Education, Leisure, Health & Personal Care";
-            const prompt = `You are analyzing a bank or credit card statement PDF. Extract ALL individual transaction line items that are charges/expenses (NOT payments, credits, or refunds).
+        function base64ToBytes(base64Data) {
+            const binary = atob(base64Data.replace(/-/g, '+').replace(/_/g, '/'));
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            return bytes;
+        }
 
+        function bytesToBase64(bytes) {
+            // Chunked — String.fromCharCode(...bytes) blows the stack on large PDFs.
+            let binary = '';
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {
+                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+            }
+            return btoa(binary);
+        }
+
+        // 0 means "unknown" — callers then skip splitting rather than guessing.
+        async function pdfPageCount(base64Data) {
+            if (!window.PDFLib) return 0;
+            try {
+                const doc = await PDFLib.PDFDocument.load(base64ToBytes(base64Data), { ignoreEncryption: true });
+                return doc.getPageCount();
+            } catch (err) {
+                console.error('pdfPageCount:', err);
+                return 0;
+            }
+        }
+
+        async function slicePdfBase64(base64Data, firstPage, lastPage) {
+            if (!window.PDFLib) return null;
+            try {
+                const src = await PDFLib.PDFDocument.load(base64ToBytes(base64Data), { ignoreEncryption: true });
+                const out = await PDFLib.PDFDocument.create();
+                const indices = [];
+                for (let p = firstPage; p <= Math.min(lastPage, src.getPageCount()); p++) indices.push(p - 1);
+                if (indices.length === 0) return null;
+                const pages = await out.copyPages(src, indices);
+                pages.forEach(p => out.addPage(p));
+                return bytesToBase64(await out.save());
+            } catch (err) {
+                console.error('slicePdfBase64:', err);
+                return null;
+            }
+        }
+
+        // Pull every complete {...} object out of a truncated "transactions" array.
+        // A cut-off response still contains dozens of valid rows; this keeps them.
+        function salvageTransactions(text) {
+            const found = [];
+            const key = text.indexOf('"transactions"');
+            if (key === -1) return found;
+            let i = text.indexOf('[', key);
+            if (i === -1) return found;
+            let depth = 0, start = -1, inStr = false, escaped = false;
+            for (i++; i < text.length; i++) {
+                const ch = text[i];
+                if (inStr) {
+                    if (escaped) escaped = false;
+                    else if (ch === '\\') escaped = true;
+                    else if (ch === '"') inStr = false;
+                    continue;
+                }
+                if (ch === '"') inStr = true;
+                else if (ch === '{') { if (depth === 0) start = i; depth++; }
+                else if (ch === '}') {
+                    depth--;
+                    if (depth === 0 && start !== -1) {
+                        try { found.push(JSON.parse(text.slice(start, i + 1))); } catch (e) { /* partial object */ }
+                        start = -1;
+                    }
+                } else if (ch === ']' && depth === 0) break;
+            }
+            return found;
+        }
+
+        function salvageCards(text) {
+            const match = text.match(/"cards_in_statement"\s*:\s*\[([^\]]*)\]/);
+            if (!match) return [];
+            return (match[1].match(/"\s*(\d{3,4})\s*"/g) || []).map(s => s.replace(/[^\d]/g, ''));
+        }
+
+        function parseStatementPayload(text) {
+            const cleaned = (text || '').trim().replace(/^```json\s*/i, '').replace(/^```\s*/, '').replace(/\s*```$/, '');
+            const start = cleaned.indexOf('{');
+            if (start === -1) return { transactions: [], cards: [], complete: false };
+            const body = cleaned.slice(start);
+            try {
+                const obj = JSON.parse(body);
+                return {
+                    transactions: Array.isArray(obj.transactions) ? obj.transactions : [],
+                    cards: Array.isArray(obj.cards_in_statement) ? obj.cards_in_statement : [],
+                    complete: true
+                };
+            } catch (e) {
+                return { transactions: salvageTransactions(body), cards: salvageCards(body), complete: false };
+            }
+        }
+
+        // source_text carries the bank's reference number, which is what distinguishes
+        // two genuinely separate same-day, same-amount purchases at the same merchant.
+        function statementTxKey(tx) {
+            const norm = v => (v == null ? '' : v.toString().replace(/\s+/g, ' ').trim().toLowerCase());
+            return [
+                norm(tx.date),
+                Number(tx.amount) || 0,
+                norm(tx.currency),
+                norm(tx.card_last_four).replace(/\D/g, '').slice(-4),
+                norm(tx.vendor),
+                norm(tx.source_text)
+            ].join('|');
+        }
+
+        function mergeStatementResult(acc, res) {
+            for (const card of res.cards) {
+                const cleaned = (card || '').toString().replace(/\D/g, '').slice(-4);
+                if (cleaned) acc.cards.add(cleaned);
+            }
+            let added = 0;
+            for (const tx of res.transactions) {
+                if (!tx || typeof tx !== 'object') continue;
+                const key = statementTxKey(tx);
+                if (acc.seen.has(key)) continue;
+                acc.seen.add(key);
+                // Remember which Gemini log this row came from so "jump to log" still
+                // works now that one PDF can produce several calls.
+                tx.__logIndex = geminiLogs.length - 1;
+                acc.transactions.push(tx);
+                added++;
+            }
+            return added;
+        }
+
+        async function callStatementGemini(prompt, pdfs, label) {
+            const parts = [{ text: prompt }];
+            for (const pdf of pdfs) {
+                parts.push({ inline_data: { mime_type: "application/pdf", data: pdf.data } });
+            }
+
+            const baseConfig = {
+                maxOutputTokens: STATEMENT_MAX_OUTPUT_TOKENS,
+                responseMimeType: "application/json"
+            };
+            // Reasoning is billed against the same output budget, so cap it — that is
+            // what starved the JSON before. The field name varies by model generation
+            // and we pin `gemini-flash-latest`, so retry without it if it's rejected.
+            const attempts = [
+                { ...baseConfig, thinkingConfig: { thinkingLevel: "low" } },
+                baseConfig
+            ];
+
+            let lastError = null;
+            for (let a = 0; a < attempts.length; a++) {
+                const generationConfig = attempts[a];
+                let apiUrl, headers;
+                if (GEMINI_API_KEY) {
+                    apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${GEMINI_API_KEY}`;
+                    headers = { 'Content-Type': 'application/json' };
+                } else {
+                    apiUrl = `https://us-central1-aiplatform.googleapis.com/v1/projects/${GOOGLE_CLOUD_PROJECT_ID}/locations/us-central1/publishers/google/models/gemini-flash-latest:generateContent`;
+                    headers = {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${gapi.client.getToken().access_token}`
+                    };
+                }
+
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: headers,
+                    body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig })
+                });
+                const result = await response.json();
+                addGeminiLog(`STATEMENT PARSE${label ? ' ' + label : ''}`, prompt, "RESPONSE", JSON.stringify(result, null, 2), !response.ok);
+
+                if (!response.ok || result.error) {
+                    const detail = (result.error && result.error.message) || response.statusText || 'unknown error';
+                    lastError = new Error(`Gemini API ${response.status}: ${detail}`);
+                    // A 400 on the first attempt is most likely the thinking field.
+                    if (response.status === 400 && a < attempts.length - 1) continue;
+                    throw lastError;
+                }
+
+                const candidate = (result.candidates && result.candidates[0]) || null;
+                if (!candidate) {
+                    const blocked = result.promptFeedback && result.promptFeedback.blockReason;
+                    throw new Error(blocked ? `Gemini blocked the request (${blocked}).` : 'Gemini returned no candidates.');
+                }
+                const textParts = (candidate.content && candidate.content.parts) || [];
+                return {
+                    text: textParts.filter(p => !p.thought).map(p => p.text || '').join(''),
+                    finishReason: candidate.finishReason || ''
+                };
+            }
+            throw lastError || new Error('Gemini returned no usable response.');
+        }
+
+        function buildStatementPrompt(excerpt) {
+            const categories = "Telco, Utilities, Transport, Unclassified, Insurance, Pets, Groceries, Wedding, Renovation, Hardware, Household, Holidays, Eating out, Services, Clothes, Taxes, Gifts, Education, Leisure, Health & Personal Care";
+            const scope = excerpt
+                ? `\nIMPORTANT: this PDF is an EXCERPT — pages ${excerpt.first}-${excerpt.last} of a ${excerpt.total}-page statement. Extract every transaction visible here. Ignore the page numbers printed on the pages themselves. Do not worry that the running totals or opening/closing balances look wrong, and do not invent transactions from pages you cannot see; the remaining pages are processed separately.\n`
+                : '';
+            const prompt = `You are analyzing a bank or credit card statement PDF. Extract ALL individual transaction line items that are charges/expenses (NOT payments, credits, or refunds).
+${scope}
 For each transaction extract:
 - date (YYYY-MM-DD): the transaction/charge date, NOT the posting/statement date.
 - vendor: the merchant or business name. Strip any markdown link syntax — e.g. "[Apple.com](http://Apple.com)" must become "Apple.com". Do NOT use a long numeric transaction reference (like "SINGAPOR6182475543672" or "812881068") as the vendor — those are payment IDs. Look at the line(s) immediately above/below for the real merchant; FX transactions often split the merchant name across continuation lines. If the merchant is genuinely unknown, infer a sensible label from context (e.g. "Airline/Travel" if the surrounding text mentions an airline or travel category).
@@ -2217,52 +2423,104 @@ Rules:
 - Expand obvious truncations when context makes them clear (e.g. "Sagye Korean Restauran" -> "Sagye Korean Restaurant")
 - Card attribution: when the statement groups transactions by cardholder/card, attribute each transaction to its section's card. Do not collapse multi-card statements onto a single card.
 - Return minified JSON only, no explanations`;
+            return prompt;
+        }
 
-            try {
-                let apiUrl, headers;
-                const parts = [{ text: prompt }];
-                for (const pdf of pdfDataArray) {
-                    parts.push({ inline_data: { mime_type: "application/pdf", data: pdf.data } });
-                }
-                const payload = { contents: [{ role: "user", parts }] };
-
-                if (GEMINI_API_KEY) {
-                    apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${GEMINI_API_KEY}`;
-                    headers = { 'Content-Type': 'application/json' };
-                } else {
-                    const location = 'us-central1';
-                    const model = 'gemini-flash-latest';
-                    apiUrl = `https://us-central1-aiplatform.googleapis.com/v1/projects/${GOOGLE_CLOUD_PROJECT_ID}/locations/${location}/publishers/google/models/${model}:generateContent`;
-                    headers = {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${gapi.client.getToken().access_token}`
-                    };
-                }
-
-                const response = await fetch(apiUrl, {
-                    method: 'POST',
-                    headers: headers,
-                    body: JSON.stringify(payload)
-                });
-
-                const result = await response.json();
-                addGeminiLog("STATEMENT PARSE", prompt, "RESPONSE", JSON.stringify(result, null, 2));
-
-                if (result.candidates && result.candidates[0]?.content?.parts[0]?.text) {
-                    let text = result.candidates[0].content.parts[0].text.trim();
-                    text = text.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-                    const jsonStart = text.indexOf('{');
-                    const jsonEnd = text.lastIndexOf('}');
-                    if (jsonStart !== -1 && jsonEnd !== -1) {
-                        return JSON.parse(text.substring(jsonStart, jsonEnd + 1));
-                    }
-                }
-                return null;
-            } catch (error) {
-                console.error('extractStatementData:', error);
-                addGeminiLog("STATEMENT PARSE ERROR", prompt, "ERROR", error.message, true);
-                return null;
+        function planStatementChunks(pageCount) {
+            // Unknown page count (pdf-lib missing, or a PDF it can't open) or a short
+            // statement: one call, exactly as before.
+            if (!pageCount || pageCount <= STATEMENT_PAGES_PER_CHUNK) return [null];
+            const parts = Math.ceil(pageCount / STATEMENT_PAGES_PER_CHUNK);
+            const size = Math.ceil(pageCount / parts);
+            const chunks = [];
+            for (let first = 1; first <= pageCount; first += size) {
+                chunks.push({ first, last: Math.min(first + size - 1, pageCount) });
             }
+            return chunks;
+        }
+
+        async function extractStatementChunk(pdf, chunk, pageCount, acc, depth) {
+            const label = chunk ? `pages ${chunk.first}-${chunk.last}` : 'all pages';
+
+            let payload = pdf;
+            if (chunk) {
+                const sliced = await slicePdfBase64(pdf.data, chunk.first, chunk.last);
+                if (!sliced) {
+                    acc.partial = true;
+                    acc.errors.push(`${pdf.filename} (${label}): could not split the PDF, these pages were skipped.`);
+                    return;
+                }
+                payload = { data: sliced, filename: pdf.filename };
+            }
+
+            let res;
+            try {
+                const prompt = buildStatementPrompt(chunk ? { first: chunk.first, last: chunk.last, total: pageCount } : null);
+                const reply = await callStatementGemini(prompt, [payload], chunk ? `(${label})` : '');
+                res = parseStatementPayload(reply.text);
+                res.truncated = reply.finishReason === 'MAX_TOKENS' || !res.complete;
+            } catch (err) {
+                console.error('extractStatementChunk:', err);
+                addGeminiLog(`STATEMENT PARSE ERROR (${label})`, `${pdf.filename} — ${label}`, "ERROR", err.message, true);
+                acc.partial = true;
+                acc.errors.push(`${pdf.filename} (${label}): ${err.message}`);
+                return;
+            }
+
+            // Keep whatever came back before deciding whether to retry — a truncated
+            // response still holds every transaction it managed to write. If we do
+            // re-split, the halves cover the same pages and most rows dedupe exactly;
+            // any that don't surface as a visible duplicate in the review queue, which
+            // is the right way round for money — never silently drop a transaction.
+            const added = mergeStatementResult(acc, res);
+            if (!res.truncated) return;
+
+            const pages = chunk ? (chunk.last - chunk.first + 1) : pageCount;
+            if (pages <= 1 || depth >= STATEMENT_MAX_SPLIT_DEPTH) {
+                acc.partial = true;
+                acc.errors.push(`${pdf.filename} (${label}): response hit the token limit and cannot be split further — recovered ${added} transaction(s), some may be missing.`);
+                return;
+            }
+
+            const first = chunk ? chunk.first : 1;
+            const last = chunk ? chunk.last : pageCount;
+            const mid = Math.floor((first + last) / 2);
+            logActivity(`${pdf.filename}: ${label} exceeded the response limit (recovered ${added}) — retrying as two smaller parts.`, 'success', 'stmt-status');
+            await extractStatementChunk(pdf, { first, last: mid }, pageCount, acc, depth + 1);
+            await extractStatementChunk(pdf, { first: mid + 1, last }, pageCount, acc, depth + 1);
+        }
+
+        async function extractStatementData(pdfDataArray) {
+            const acc = { transactions: [], cards: new Set(), seen: new Set(), errors: [], partial: false };
+
+            for (const pdf of pdfDataArray) {
+                const pageCount = await pdfPageCount(pdf.data);
+                const chunks = planStatementChunks(pageCount);
+                if (chunks.length > 1) {
+                    logActivity(`${pdf.filename}: ${pageCount} pages — analyzing in ${chunks.length} parts.`, 'success', 'stmt-status');
+                }
+                for (let i = 0; i < chunks.length; i++) {
+                    if (i > 0) await new Promise(r => setTimeout(r, 1000));
+                    await extractStatementChunk(pdf, chunks[i], pageCount, acc, 0);
+                }
+            }
+
+            const cards = [...acc.cards];
+            // A chunk that didn't happen to include the card header leaves card_last_four
+            // empty. If the whole document only ever showed one card, that's unambiguous.
+            if (cards.length === 1) {
+                acc.transactions.forEach(tx => {
+                    if (!(tx.card_last_four || '').toString().replace(/\D/g, '')) tx.card_last_four = cards[0];
+                });
+            }
+
+            if (acc.transactions.length === 0 && acc.errors.length === 0) return null;
+            return {
+                transactions: acc.transactions,
+                cards_in_statement: cards,
+                partial: acc.partial,
+                errors: acc.errors
+            };
         }
 
         async function processStatements() {
@@ -2289,6 +2547,10 @@ Rules:
                     logActivity(`Analyzing ${pdf.filename} (${i + 1}/${pdfDataArray.length})...`, 'success', 'stmt-status');
                     const data = await extractStatementData([pdf]);
 
+                    if (data && Array.isArray(data.errors)) {
+                        data.errors.forEach(msg => logActivity(msg, 'error'));
+                    }
+
                     if (data && data.transactions && data.transactions.length > 0) {
                         const cardsInPdf = new Set();
 
@@ -2311,7 +2573,7 @@ Rules:
                                 statementFile: pdf.filename,
                                 emailNumber: idx + 1,
                                 totalEmails: data.transactions.length,
-                                logIndex: geminiLogs.length - 1
+                                logIndex: typeof tx.__logIndex === 'number' ? tx.__logIndex : geminiLogs.length - 1
                             });
                         });
 
@@ -2326,6 +2588,9 @@ Rules:
                             ? [...cardsInPdf].map(c => `****${c}`).join(', ')
                             : '****????';
                         logActivity(`${pdf.filename}: ${data.transactions.length} transactions found (${cardsInPdf.size > 1 ? 'cards' : 'card'}: ${cardLabel})`, 'success');
+                        if (data.partial) {
+                            logActivity(`${pdf.filename}: results are INCOMPLETE — some pages could not be fully parsed. Check the statement before importing.`, 'error');
+                        }
                     } else {
                         logActivity(`${pdf.filename}: No transactions extracted.`, 'error');
                     }
